@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<kcfg xmlns="http://www.kde.org/standards/kcfg/1.0"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.kde.org/standards/kcfg/1.0
+      http://www.kde.org/standards/kcfg/1.0/kcfg.xsd">
+  <kcfgfile name=""/>
+  <group name="General">
+    <entry name="WorkshopDir" type="String">
+      <label>Steam Workshop 431960 directory</label>
+      <default></default>
+    </entry>
+    <entry name="WallpaperPath" type="String">
+      <label>Selected Scene wallpaper directory or .pkg path</label>
+      <default></default>
+    </entry>
+    <entry name="Fps" type="Int">
+      <label>Target frame rate</label>
+      <default>30</default>
+    </entry>
+    <entry name="EnableAudio" type="Bool">
+      <label>Enable real-time audio spectrum capture</label>
+      <default>true</default>
+    </entry>
+    <entry name="PropsJson" type="String">
+      <label>JSON overrides for project.json properties</label>
+      <default>{}</default>
+    </entry>
+  </group>
+</kcfg>

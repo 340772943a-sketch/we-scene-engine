@@ -1,0 +1,23 @@
+{
+    "KPackageStructure": "Plasma/Wallpaper",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "340772943a-sketch"
+            },
+            {
+                "Name": "Antigravity (Gemini)"
+            }
+        ],
+        "Category": "",
+        "Description": "Run Steam Wallpaper Engine Scene wallpapers with project.json property customization",
+        "Description[zh_CN]": "运行 Steam Wallpaper Engine Scene 场景壁纸，支持动态配置 project.json 属性",
+        "Icon": "preferences-desktop-wallpaper",
+        "Id": "com.we.sceneengine",
+        "License": "GPLv3",
+        "Name": "WE Scene Engine",
+        "Name[zh_CN]": "WE Scene 场景壁纸引擎",
+        "Version": "1.0.0"
+    },
+    "X-KDE-ParentApp": "org.kde.plasmashell"
+}

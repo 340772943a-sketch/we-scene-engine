@@ -1,0 +1,389 @@
+#include "particles.hpp"
+
+#include <algorithm>
+#include <cmath>
+
+namespace we {
+
+namespace {
+constexpr float kTwoPi = 6.28318530718f;
+
+float jFloat(const nlohmann::json& j, const char* key, float def) {
+    if (!j.is_object() || !j.contains(key) || j[key].is_null()) return def;
+    return parseWeFloat(j[key], def);
+}
+
+int jInt(const nlohmann::json& j, const char* key, int def) {
+    return (int)jFloat(j, key, (float)def);
+}
+
+std::string jStr(const nlohmann::json& j, const char* key, const std::string& def = "") {
+    if (!j.is_object() || !j.contains(key) || !j[key].is_string()) return def;
+    return j[key].get<std::string>();
+}
+}
+
+float ParticleSystem::randRange(float a, float b) {
+    if (a > b) std::swap(a, b);
+    std::uniform_real_distribution<float> dist(a, b);
+    return dist(rng_);
+}
+
+void ParticleSystem::init(const ParticleObjectDef& def) {
+    def_ = def;
+    rng_.seed(1337u + (unsigned)def.id * 7919u);
+
+    const auto& pj = def.particleJson;
+    // Skip cursor-locked trail emitters (e.g. Trails 2 with controlpoint[0].flags & 1 or zero-radius rope emitter)
+    // so they don't pile up into a stationary glowing dot in the center of the wallpaper.
+    bool cursorLocked = false;
+    if (pj.contains("controlpoint") && pj["controlpoint"].is_array() && !pj["controlpoint"].empty()) {
+        int cpFlags = jInt(pj["controlpoint"][0], "flags", 0);
+        if ((cpFlags & 1) != 0) cursorLocked = true;
+    }
+    if (cursorLocked) {
+        disabledCursorLocked_ = true;
+        def_.visible = false;
+        return;
+    }
+
+    maxCount_ = jInt(pj, "maxcount", 200);
+    if (maxCount_ <= 0) maxCount_ = 100;
+    if (maxCount_ > 4000) maxCount_ = 4000;
+
+    if (pj.contains("emitter") && pj["emitter"].is_array() && !pj["emitter"].empty()) {
+        const auto& em = pj["emitter"][0];
+        std::string ename = jStr(em, "name", "sphererandom");
+        isBoxEmitter_ = (ename == "boxrandom");
+        emitRate_ = jFloat(em, "rate", 20.0f);
+        if (em.contains("distancemax") && em["distancemax"].is_string()) {
+            emitBoxMax_ = parseWeVec3(em["distancemax"], {100, 100, 0});
+            emitDistMax_ = std::max(emitBoxMax_.x, emitBoxMax_.y);
+        } else {
+            emitDistMax_ = jFloat(em, "distancemax", 200.0f);
+        }
+        emitDistMin_ = jFloat(em, "distancemin", 0.0f);
+    }
+
+    if (pj.contains("initializer") && pj["initializer"].is_array()) {
+        for (const auto& ini : pj["initializer"]) {
+            std::string n = jStr(ini, "name");
+            if (n == "lifetimerandom") {
+                lifeMin_ = jFloat(ini, "min", 1.0f);
+                lifeMax_ = jFloat(ini, "max", 3.0f);
+            } else if (n == "sizerandom") {
+                sizeMin_ = jFloat(ini, "min", 10.0f);
+                sizeMax_ = jFloat(ini, "max", 30.0f);
+            } else if (n == "colorrandom") {
+                if (ini.contains("min")) {
+                    colorMin_ = parseWeVec3(ini["min"], {255, 255, 255});
+                    if (colorMin_.x > 1.0f || colorMin_.y > 1.0f || colorMin_.z > 1.0f) {
+                        colorMin_.x /= 255.0f; colorMin_.y /= 255.0f; colorMin_.z /= 255.0f;
+                    }
+                }
+                if (ini.contains("max")) {
+                    colorMax_ = parseWeVec3(ini["max"], {255, 255, 255});
+                    if (colorMax_.x > 1.0f || colorMax_.y > 1.0f || colorMax_.z > 1.0f) {
+                        colorMax_.x /= 255.0f; colorMax_.y /= 255.0f; colorMax_.z /= 255.0f;
+                    }
+                } else {
+                    colorMax_ = colorMin_;
+                }
+            } else if (n == "velocityrandom") {
+                if (ini.contains("min")) velMin_ = parseWeVec3(ini["min"], {-20, -20, 0});
+                if (ini.contains("max")) velMax_ = parseWeVec3(ini["max"], {20, 20, 0});
+            } else if (n == "alpharandom") {
+                alphaMin_ = jFloat(ini, "min", 1.0f);
+                alphaMax_ = jFloat(ini, "max", 1.0f);
+            } else if (n == "rotationrandom") {
+                hasRotRandom_ = true;
+            } else if (n == "angularvelocityrandom") {
+                hasAngVelRandom_ = true;
+            }
+        }
+    }
+
+    if (pj.contains("operator") && pj["operator"].is_array()) {
+        for (const auto& op : pj["operator"]) {
+            std::string n = jStr(op, "name");
+            if (n == "movement") {
+                drag_ = jFloat(op, "drag", 0.0f);
+            } else if (n == "angularmovement") {
+                angDrag_ = jFloat(op, "drag", 0.05f);
+            } else if (n == "alphafade") {
+                hasAlphaFade_ = true;
+                fadeInTime_ = jFloat(op, "fadeintime", 0.5f);
+                fadeOutTime_ = jFloat(op, "fadeouttime", 0.5f);
+            } else if (n == "sizechange") {
+                hasSizeChange_ = true;
+                sizeStart_ = jFloat(op, "startvalue", 1.0f);
+                sizeEnd_ = jFloat(op, "endvalue", 1.0f);
+            } else if (n == "controlpointattract") {
+                hasAttract_ = true;
+                if (op.contains("origin")) attractOrigin_ = parseWeVec3(op["origin"], {0, 0, 0});
+                attractScale_ = jFloat(op, "scale", 0.0f);
+                attractThreshold_ = jFloat(op, "threshold", 512.0f);
+            } else if (n == "vortex_v2" || n == "vortex") {
+                hasVortex_ = true;
+                vortexDistInner_ = jFloat(op, "distanceinner", 200.0f);
+                vortexDistOuter_ = jFloat(op, "distanceouter", 600.0f);
+                vortexSpeedInner_ = jFloat(op, "speedinner", 100.0f);
+                if (op.contains("speedouter")) {
+                    vortexSpeedOuter_ = jFloat(op, "speedouter", 0.0f);
+                    vortexHasOuterSpeed_ = true;
+                }
+                vortexAudioMode_ = jInt(op, "audioprocessingmode", 0);
+                if (op.contains("audioprocessingbounds")) {
+                    vortexAudioBounds_ = parseWeVec2(op["audioprocessingbounds"], {0.0f, 1.0f});
+                }
+            }
+        }
+    }
+
+    if (pj.contains("renderer") && pj["renderer"].is_array() && !pj["renderer"].empty()) {
+        const auto& r = pj["renderer"][0];
+        std::string rname = jStr(r, "name");
+        if (rname == "spritetrail") {
+            isSpriteTrail_ = true;
+            trailLength_ = jFloat(r, "length", 0.02f);
+        } else if (rname == "ropetrail" || rname == "rope") {
+            isRopeTrail_ = true;
+            trailLength_ = jFloat(r, "length", 10.0f);
+            ropeSegments_ = std::clamp(jInt(r, "segments", 16), 4, 24);
+        }
+    }
+
+    // Pre-warm simulation if starttime > 0
+    float startTime = jFloat(pj, "starttime", 0.0f);
+    if (startTime > 0.0f) {
+        AudioSpectrum silent{};
+        int steps = isRopeTrail_ ? std::min(300, std::max(60, (int)(startTime * 2.0f))) : std::min(120, (int)(startTime * 20.0f));
+        float stepDt = std::min(0.1f, startTime / std::max(1, steps));
+        for (int i = 0; i < steps; ++i) {
+            update(stepDt, silent);
+        }
+    }
+}
+
+void ParticleSystem::spawnOne() {
+    Particle p;
+    if (isBoxEmitter_) {
+        p.pos = {
+            randRange(-emitBoxMax_.x, emitBoxMax_.x),
+            randRange(-emitBoxMax_.y, emitBoxMax_.y),
+            0.0f
+        };
+    } else {
+        float angle = randRange(0.0f, kTwoPi);
+        float r = randRange(emitDistMin_, emitDistMax_);
+        p.pos = {std::cos(angle) * r, std::sin(angle) * r, 0.0f};
+    }
+    p.vel = {
+        randRange(velMin_.x, velMax_.x),
+        randRange(velMin_.y, velMax_.y),
+        0.0f
+    };
+    p.lifetime = std::max(0.1f, randRange(lifeMin_, lifeMax_));
+    p.age = 0.0f;
+    p.baseSize = randRange(sizeMin_, sizeMax_);
+    p.size = p.baseSize;
+    p.rot = hasRotRandom_ ? randRange(0.0f, kTwoPi) : 0.0f;
+    p.angVel = hasAngVelRandom_ ? randRange(-3.0f, 3.0f) : 0.0f;
+    p.color = {
+        randRange(colorMin_.x, colorMax_.x),
+        randRange(colorMin_.y, colorMax_.y),
+        randRange(colorMin_.z, colorMax_.z)
+    };
+    if (def_.hasOverrideColor) {
+        p.color.x *= def_.overrideColor.x;
+        p.color.y *= def_.overrideColor.y;
+        p.color.z *= def_.overrideColor.z;
+    }
+    p.baseAlpha = randRange(alphaMin_, alphaMax_) * def_.overrideAlpha;
+    p.alpha = p.baseAlpha;
+    if (isRopeTrail_) {
+        p.trail.push_back({p.pos.x, p.pos.y});
+    }
+    particles_.push_back(std::move(p));
+}
+
+void ParticleSystem::update(float dt, const AudioSpectrum& audio) {
+    if (!def_.visible) {
+        instances_.clear();
+        return;
+    }
+    dt = std::clamp(dt, 0.0f, 0.1f);
+
+    float rateMult = def_.overrideRate;
+    if (def_.rateAudioScript.enabled) {
+        int f = std::clamp(def_.rateAudioScript.frequency, 0, 15);
+        float avg = 0.5f * (audio.left16[f] + audio.right16[f]);
+        float delta = avg - def_.rateAudioScript.smoothState;
+        def_.rateAudioScript.smoothState += delta * std::min(1.0f, dt * def_.rateAudioScript.smoothing);
+        def_.rateAudioScript.smoothState = std::clamp(def_.rateAudioScript.smoothState, 0.0f, 1.0f);
+        float valDelta = def_.rateAudioScript.maxValue - def_.rateAudioScript.minValue;
+        rateMult = def_.rateAudioScript.baseValue * (def_.rateAudioScript.smoothState * valDelta + def_.rateAudioScript.minValue);
+    }
+
+    emitAccum_ += emitRate_ * rateMult * dt;
+    while (emitAccum_ >= 1.0f && (int)particles_.size() < maxCount_) {
+        spawnOne();
+        emitAccum_ -= 1.0f;
+    }
+    if ((int)particles_.size() >= maxCount_) emitAccum_ = 0.0f;
+
+    // Audio boost for vortex
+    float vortexAudioFactor = 1.0f;
+    if (vortexAudioMode_ > 0) {
+        float avg = 0.5f * (audio.left16[0] + audio.right16[0] + audio.left16[1] + audio.right16[1]) * 0.5f;
+        float t = std::clamp((avg - vortexAudioBounds_.x) / std::max(0.01f, vortexAudioBounds_.y - vortexAudioBounds_.x), 0.0f, 1.0f);
+        vortexAudioFactor = 0.35f + t * 1.65f;
+    }
+
+    size_t writeIdx = 0;
+    for (size_t i = 0; i < particles_.size(); ++i) {
+        auto& p = particles_[i];
+        p.age += dt;
+        if (p.age >= p.lifetime) continue;
+
+        float lifeT = p.age / p.lifetime;
+
+        // Attract / repel from control point
+        if (hasAttract_) {
+            float dx = attractOrigin_.x - p.pos.x;
+            float dy = attractOrigin_.y - p.pos.y;
+            float dist = std::sqrt(dx * dx + dy * dy);
+            if (dist > 1.0f && dist < attractThreshold_) {
+                float force = attractScale_ / dist;
+                p.vel.x += dx * force * dt;
+                p.vel.y += dy * force * dt;
+            }
+        }
+
+        // Vortex
+        if (hasVortex_) {
+            float dx = p.pos.x;
+            float dy = p.pos.y;
+            float dist = std::sqrt(dx * dx + dy * dy);
+            if (dist > 1.0f && dist < vortexDistOuter_) {
+                float t = std::clamp((dist - vortexDistInner_) / std::max(1.0f, vortexDistOuter_ - vortexDistInner_), 0.0f, 1.0f);
+                float speed = vortexHasOuterSpeed_
+                    ? (vortexSpeedInner_ + (vortexSpeedOuter_ - vortexSpeedInner_) * t)
+                    : (vortexSpeedInner_ * (1.0f - t));
+                float tx = -dy / dist;
+                float ty = dx / dist;
+                p.vel.x += tx * speed * vortexAudioFactor * dt;
+                p.vel.y += ty * speed * vortexAudioFactor * dt;
+            }
+        }
+
+        // Drag + integrate
+        float damp = std::exp(-drag_ * dt);
+        p.vel.x *= damp;
+        p.vel.y *= damp;
+        p.pos.x += p.vel.x * dt;
+        p.pos.y += p.vel.y * dt;
+
+        // Record ropetrail history
+        if (isRopeTrail_) {
+            float sampleInterval = std::max(0.03f, trailLength_ / std::max(4.0f, (float)ropeSegments_) * 0.25f);
+            p.trailTimer += dt;
+            if (p.trailTimer >= sampleInterval || p.trail.empty()) {
+                p.trailTimer = 0.0f;
+                p.trail.push_back({p.pos.x, p.pos.y});
+                if ((int)p.trail.size() > ropeSegments_) {
+                    p.trail.erase(p.trail.begin());
+                }
+            } else {
+                p.trail.back() = {p.pos.x, p.pos.y};
+            }
+        }
+
+        p.angVel *= std::max(0.0f, 1.0f - angDrag_ * dt);
+        p.rot += p.angVel * dt;
+
+        // Size change
+        if (hasSizeChange_) {
+            float s = sizeStart_ + (sizeEnd_ - sizeStart_) * lifeT;
+            p.size = p.baseSize * s;
+        }
+
+        // Alpha fade
+        if (hasAlphaFade_) {
+            float a = 1.0f;
+            if (fadeInTime_ > 0.001f && lifeT < fadeInTime_) {
+                a = lifeT / fadeInTime_;
+            } else if (fadeOutTime_ < 0.999f && lifeT > fadeOutTime_) {
+                a = (1.0f - lifeT) / (1.0f - fadeOutTime_);
+            }
+            p.alpha = p.baseAlpha * std::clamp(a, 0.0f, 1.0f);
+        }
+
+        particles_[writeIdx++] = p;
+    }
+    particles_.resize(writeIdx);
+
+    // Build GPU instance buffer
+    instances_.clear();
+    if (isRopeTrail_) {
+        instances_.reserve(particles_.size() * (size_t)std::max(1, ropeSegments_ - 1));
+        for (const auto& p : particles_) {
+            if (p.trail.size() < 2) continue;
+            float thickness = std::max(2.0f, p.size * std::max(std::abs(def_.scale.x), std::abs(def_.scale.y)) * 2.5f);
+            size_t n = p.trail.size();
+            for (size_t k = 0; k + 1 < n; ++k) {
+                float x0 = def_.origin.x + p.trail[k].x * def_.scale.x;
+                float y0 = def_.origin.y + p.trail[k].y * def_.scale.y;
+                float x1 = def_.origin.x + p.trail[k + 1].x * def_.scale.x;
+                float y1 = def_.origin.y + p.trail[k + 1].y * def_.scale.y;
+                float dx = x1 - x0;
+                float dy = y1 - y0;
+                float segLen = std::sqrt(dx * dx + dy * dy);
+                if (segLen < 0.5f || segLen > 800.0f) continue;
+
+                float tailFade = (float)(k + 1) / (float)n;
+                ParticleInstance inst;
+                inst.pos[0] = (x0 + x1) * 0.5f;
+                inst.pos[1] = (y0 + y1) * 0.5f;
+                inst.pos[2] = def_.origin.z;
+                inst.size[0] = segLen + thickness * 0.5f;
+                inst.size[1] = thickness * (0.4f + 0.6f * tailFade);
+                inst.rot = std::atan2(dy, dx);
+                inst.color[0] = p.color.x;
+                inst.color[1] = p.color.y;
+                inst.color[2] = p.color.z;
+                inst.color[3] = std::clamp(p.alpha * tailFade, 0.0f, 1.0f);
+                instances_.push_back(inst);
+            }
+        }
+    } else {
+        instances_.resize(particles_.size());
+        for (size_t i = 0; i < particles_.size(); ++i) {
+            const auto& p = particles_[i];
+            auto& inst = instances_[i];
+            inst.pos[0] = def_.origin.x + p.pos.x * def_.scale.x;
+            inst.pos[1] = def_.origin.y + p.pos.y * def_.scale.y;
+            inst.pos[2] = def_.origin.z;
+
+            float sx = p.size * def_.scale.x;
+            float sy = p.size * def_.scale.y;
+            float rot = p.rot;
+            if (isSpriteTrail_) {
+                float speed = std::sqrt(p.vel.x * p.vel.x + p.vel.y * p.vel.y);
+                if (speed > 1.0f) {
+                    rot = std::atan2(p.vel.y, p.vel.x);
+                    sx = std::max(sx, sx * (1.0f + speed * trailLength_ * 0.25f));
+                }
+            }
+            inst.size[0] = sx;
+            inst.size[1] = sy;
+            inst.rot = rot;
+            inst.color[0] = p.color.x;
+            inst.color[1] = p.color.y;
+            inst.color[2] = p.color.z;
+            inst.color[3] = p.alpha;
+        }
+    }
+}
+
+} // namespace we

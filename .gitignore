@@ -1,0 +1,12 @@
+build/
+qa/
+*.png
+*.jpg
+!docs/screenshots/*.jpg
+*.jpeg
+*.bmp
+*.pkg
+*.tex
+.cache/
+.vscode/
+*.user
