@@ -14,17 +14,17 @@ Open-source C++20 / OpenGL 3.3 renderer for **Wallpaper Engine Scene** wallpaper
 *Screenshots below are rendered live by `we-scene-engine` from community Steam Workshop scenes. All artwork and scene design copyright belongs to their respective original creators.*  
 *以下截图均由 `we-scene-engine` 实时渲染自社区创意工坊壁纸，美术与创意版权归原作者所有。*
 
-1. **3D Perspective + 3D `.mdl` Meshes + SceneScript (`3509243656` 三体实时演算)**  
+1. **3D Perspective + 3D `.mdl` Meshes + SceneScript (`3509243656` 三体实时演算)** — [HD Still (1280×720)](docs/screenshots/three_body_3d.jpg)  
    Real-time 3-body physics across 185 SceneScripts, 8K Milky Way skybox dome, 3D stars/planet/compass ring, particle halo, and live HUD:  
-   ![Three-Body 3D Render](docs/screenshots/three_body_3d.jpg)
+   ![Three-Body 3D Render](docs/screenshots/three_body_3d.gif)
 
-2. **2D Puppet `.mdl` Skeletal Skinning + Post-Processing (`3409595232` 长安雪)**  
+2. **2D Puppet `.mdl` Skeletal Skinning + Post-Processing (`3409595232` 长安雪)** — [HD Still (1280×720)](docs/screenshots/miku_changan_snow.jpg)  
    38-bone GPU-skinned 2D puppet animation, depth parallax, water waves, foliage sway, snow particles, and real-time clock:  
-   ![Miku Changan Snow Render](docs/screenshots/miku_changan_snow.jpg)
+   ![Miku Changan Snow Render](docs/screenshots/miku_changan_snow.gif)
 
-3. **Particle `ropetrail` Star Trails + 3D Orbital Rings + Water Ripples (`3354366708` 星河沉梦)**  
+3. **Particle `ropetrail` Star Trails + 3D Orbital Rings + Water Ripples (`3354366708` 星河沉梦)** — [HD Still (1280×720)](docs/screenshots/starry_river_trails.jpg)  
    Curved ribbon particles, 3D `.mdl` rings around the moon, audio spectrum bars, water ripple refraction, and date/weekday clock:  
-   ![Starry River Trails Render](docs/screenshots/starry_river_trails.jpg)
+   ![Starry River Trails Render](docs/screenshots/starry_river_trails.gif)
 
 ---
 
