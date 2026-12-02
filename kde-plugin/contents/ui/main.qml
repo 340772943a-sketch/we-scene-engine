@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Window
 import org.kde.plasma.plasmoid
 import org.kde.plasma.plasma5support as Plasma5Support
 
@@ -106,31 +107,49 @@ WallpaperItem {
         }
     }
 
-    // Passive pointer handlers: observe desktop hover & left-drag without ever
-    // intercepting right-click context menu or desktop icon clicks.
-    HoverHandler {
-        id: hoverHandler
-        onPointChanged: {
-            if (root.width > 0 && root.height > 0) {
-                root.sendPointer(point.position.x / root.width, 1.0 - point.position.y / root.height, leftPressHandler.active, false);
-            }
-        }
-    }
+    // Passive full-desktop pointer observer mounted on DesktopView's Window.contentItem
+    // above FolderView so hover & left-drag cover 100% of the desktop without ever
+    // intercepting FolderView icons, selection, or the right-click context menu.
+    Item {
+        id: pointerOverlay
+        parent: root.Window.contentItem ? root.Window.contentItem : root
+        x: 0
+        y: 0
+        width: parent ? parent.width : root.width
+        height: parent ? parent.height : root.height
+        z: 999999
 
-    PointHandler {
-        id: leftPressHandler
-        acceptedButtons: Qt.LeftButton
-        grabPermissions: PointerHandler.TakeOverForbidden
-        onActiveChanged: {
-            if (root.width > 0 && root.height > 0) {
-                var px = active ? point.position.x : hoverHandler.point.position.x;
-                var py = active ? point.position.y : hoverHandler.point.position.y;
-                root.sendPointer(px / root.width, 1.0 - py / root.height, active, true);
+        HoverHandler {
+            id: hoverHandler
+            blocking: false
+            onPointChanged: {
+                if (pointerOverlay.width > 0 && pointerOverlay.height > 0) {
+                    root.sendPointer(point.position.x / pointerOverlay.width,
+                                     1.0 - point.position.y / pointerOverlay.height,
+                                     leftPressHandler.active, false);
+                }
             }
         }
-        onPointChanged: {
-            if (active && root.width > 0 && root.height > 0) {
-                root.sendPointer(point.position.x / root.width, 1.0 - point.position.y / root.height, true, false);
+
+        PointHandler {
+            id: leftPressHandler
+            acceptedButtons: Qt.LeftButton
+            grabPermissions: PointerHandler.TakeOverForbidden
+            onActiveChanged: {
+                if (pointerOverlay.width > 0 && pointerOverlay.height > 0) {
+                    var px = active ? point.position.x : hoverHandler.point.position.x;
+                    var py = active ? point.position.y : hoverHandler.point.position.y;
+                    root.sendPointer(px / pointerOverlay.width,
+                                     1.0 - py / pointerOverlay.height,
+                                     active, true);
+                }
+            }
+            onPointChanged: {
+                if (active && pointerOverlay.width > 0 && pointerOverlay.height > 0) {
+                    root.sendPointer(point.position.x / pointerOverlay.width,
+                                     1.0 - point.position.y / pointerOverlay.height,
+                                     true, false);
+                }
             }
         }
     }
@@ -205,6 +224,7 @@ WallpaperItem {
     }
 
     Component.onDestruction: {
+        pointerOverlay.parent = root;
         frameTimer.stop();
         execSource.run("python3 " + shellQuote(helperScript) + " --stop " + shellQuote(screenName));
     }
