@@ -30,7 +30,7 @@ class SceneRenderer {
 public:
     bool init(QOpenGLFunctions_3_3_Core* gl, const SceneData& scene);
     void resize(QOpenGLFunctions_3_3_Core* gl, int width, int height);
-    void render(QOpenGLFunctions_3_3_Core* gl, double dt, const AudioSpectrum& audio, float pointerX, float pointerY, GLuint targetFbo);
+    void render(QOpenGLFunctions_3_3_Core* gl, double dt, const AudioSpectrum& audio, float pointerX, float pointerY, GLuint targetFbo, bool pointerDown = false);
     void shutdown(QOpenGLFunctions_3_3_Core* gl);
 
 private:
@@ -123,6 +123,8 @@ private:
     int fboWidth_ = 0;
     int fboHeight_ = 0;
     double elapsedTime_ = 0.0;
+    float smoothPtrX_ = 0.5f;
+    float smoothPtrY_ = 0.5f;
 };
 
 } // namespace we

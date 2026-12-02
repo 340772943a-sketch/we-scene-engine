@@ -37,7 +37,7 @@ struct LiveNodeState {
 class SceneScriptEngine {
 public:
     void init(const SceneData& scene);
-    void update(double dt, double elapsedTime, const AudioSpectrum& audio, float pointerX, float pointerY);
+    void update(double dt, double elapsedTime, const AudioSpectrum& audio, float pointerX, float pointerY, bool pointerDown = false);
 
     bool hasScripts() const { return !compiledScripts_.empty(); }
     const LiveNodeState* findNode(int id) const;
@@ -48,6 +48,9 @@ private:
         std::string propName; // "visible", "alpha", "origin", "scale", "angles", "color", "text"
         QJSValue initFn;
         QJSValue updateFn;
+        QJSValue cursorDownFn;
+        QJSValue cursorUpFn;
+        QJSValue cursorMoveFn;
         bool failed = false;
     };
 
@@ -66,6 +69,9 @@ private:
 
     int orthoW_ = 1920;
     int orthoH_ = 1080;
+    bool prevPointerDown_ = false;
+    float prevPointerX_ = 0.5f;
+    float prevPointerY_ = 0.5f;
     std::unordered_map<int, LiveNodeState> nodes_;
     std::vector<int> nodeOrder_;
     std::vector<CompiledScript> compiledScripts_;

@@ -7,6 +7,7 @@
 #include <QCursor>
 #include <QElapsedTimer>
 #include <QKeyEvent>
+#include <QMouseEvent>
 #include <QOffscreenSurface>
 #include <QOpenGLContext>
 #include <QOpenGLFunctions_3_3_Core>
@@ -28,6 +29,11 @@
 #include <iostream>
 #include <string>
 #include <thread>
+
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 namespace fs = std::filesystem;
 
@@ -70,13 +76,84 @@ bool writeBmpAtomic(const fs::path& dir, int w, int h, const uint8_t* bgrBottomU
     return !ec;
 }
 
+class LoopbackMouseReceiver {
+public:
+    ~LoopbackMouseReceiver() { stop(); }
+
+    bool start(int port) {
+        stop();
+        if (port <= 0 || port > 65535) return false;
+        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) return false;
+        int opt = 1;
+        ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        int flags = ::fcntl(fd, F_GETFL, 0);
+        if (flags >= 0) ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons((uint16_t)port);
+        if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0 || ::listen(fd, 16) < 0) {
+            ::close(fd);
+            return false;
+        }
+        listenFd_ = fd;
+        return true;
+    }
+
+    void poll(float& outX, float& outY, bool& outDown) {
+        if (listenFd_ < 0) return;
+        for (int iter = 0; iter < 32; ++iter) {
+            int cfd = ::accept(listenFd_, nullptr, nullptr);
+            if (cfd < 0) break;
+
+            timeval tv{};
+            tv.tv_usec = 5000;
+            ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+            char buf[512];
+            ssize_t n = ::recv(cfd, buf, sizeof(buf) - 1, 0);
+            if (n > 0) {
+                buf[n] = '\0';
+                if (const char* px = std::strstr(buf, "x=")) {
+                    float v = std::strtof(px + 2, nullptr);
+                    if (std::isfinite(v)) outX = std::clamp(v, 0.0f, 1.0f);
+                }
+                if (const char* py = std::strstr(buf, "y=")) {
+                    float v = std::strtof(py + 2, nullptr);
+                    if (std::isfinite(v)) outY = std::clamp(v, 0.0f, 1.0f);
+                }
+                if (const char* pd = std::strstr(buf, "d=")) {
+                    outDown = (std::atoi(pd + 2) != 0);
+                }
+            }
+            static constexpr const char kResp[] =
+                "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
+            (void)::send(cfd, kResp, sizeof(kResp) - 1, MSG_NOSIGNAL);
+            ::close(cfd);
+        }
+    }
+
+    void stop() {
+        if (listenFd_ >= 0) {
+            ::close(listenFd_);
+            listenFd_ = -1;
+        }
+    }
+
+private:
+    int listenFd_ = -1;
+};
+
 int runOffscreenMode(
     const we::SceneData& scene,
     const std::string& shmDir,
     int width,
     int height,
     int targetFps,
-    bool enableAudio)
+    bool enableAudio,
+    int mousePort)
 {
     std::signal(SIGTERM, handleSignal);
     std::signal(SIGINT, handleSignal);
@@ -131,6 +208,19 @@ int runOffscreenMode(
     we::AudioCapture audio;
     if (enableAudio) audio.start();
 
+    LoopbackMouseReceiver mouseRx;
+    if (mousePort > 0) {
+        if (mouseRx.start(mousePort)) {
+            std::cout << "[Offscreen] Listening for pointer events on 127.0.0.1:" << mousePort << "\n";
+        } else {
+            std::cerr << "[Offscreen] Warning: failed to bind mouse port " << mousePort << "\n";
+        }
+    }
+
+    float pointerX = 0.5f;
+    float pointerY = 0.5f;
+    bool pointerDown = false;
+
     std::vector<uint8_t> bgrBuf((size_t)width * (size_t)height * 3u);
     QElapsedTimer timer;
     timer.start();
@@ -143,8 +233,10 @@ int runOffscreenMode(
         lastNs = frameStartNs;
         if (dt <= 0.0 || dt > 0.25) dt = frameDurSec;
 
+        mouseRx.poll(pointerX, pointerY, pointerDown);
+
         auto spectrum = audio.snapshot();
-        renderer.render(&gl, dt, spectrum, 0.5f, 0.5f, outFbo);
+        renderer.render(&gl, dt, spectrum, pointerX, pointerY, outFbo, pointerDown);
 
         gl.glBindFramebuffer(GL_FRAMEBUFFER, outFbo);
         gl.glPixelStorei(GL_PACK_ALIGNMENT, 4);
@@ -253,6 +345,7 @@ public:
           scene_(scene), targetFps_(std::max(1, targetFps)), enableAudio_(enableAudio), screenshotPath_(screenshotPath) {
         setAttribute(Qt::WA_OpaquePaintEvent);
         setAttribute(Qt::WA_NoSystemBackground);
+        setMouseTracking(true);
     }
 
     ~WallpaperWindow() override {
@@ -302,7 +395,7 @@ protected:
         float py = std::clamp(1.0f - (float)lp.y() / std::max(1, height()), 0.0f, 1.0f);
 
         auto spectrum = audio_.snapshot();
-        renderer_.render(this, dt, spectrum, px, py, defaultFramebufferObject());
+        renderer_.render(this, dt, spectrum, px, py, defaultFramebufferObject(), leftDown_);
 
         ++frameCount_;
         if (!screenshotPath_.empty() && frameCount_ >= 10) {
@@ -324,6 +417,14 @@ protected:
         }
     }
 
+    void mousePressEvent(QMouseEvent* e) override {
+        if (e->button() == Qt::LeftButton) leftDown_ = true;
+    }
+
+    void mouseReleaseEvent(QMouseEvent* e) override {
+        if (e->button() == Qt::LeftButton) leftDown_ = false;
+    }
+
     void keyPressEvent(QKeyEvent* e) override {
         if (e->key() == Qt::Key_Escape || e->key() == Qt::Key_Q) {
             qApp->quit();
@@ -339,6 +440,7 @@ private:
     qint64 lastNsec_ = 0;
     int targetFps_ = 60;
     bool enableAudio_ = true;
+    bool leftDown_ = false;
     std::string screenshotPath_;
     int frameCount_ = 0;
 };
@@ -348,6 +450,7 @@ void printUsage(const char* argv0) {
               << "Options:\n"
               << "  --desktop            Run as standalone Wayland desktop background (LayerShellQt)\n"
               << "  --offscreen <dir>    Render headless into <dir>/frame.bmp for KDE WallpaperItem\n"
+              << "  --mouse-port <port>  Listen on 127.0.0.1:<port> for pointer events in --offscreen mode\n"
               << "  --width <W>          Offscreen render width (default: 1920)\n"
               << "  --height <H>         Offscreen render height (default: 1080)\n"
               << "  --window             Run in a normal preview window (default)\n"
@@ -383,6 +486,7 @@ int main(int argc, char* argv[]) {
     std::string offscreenDir;
     int offWidth = 1920;
     int offHeight = 1080;
+    int mousePort = 0;
     std::string screenName;
     int fps = 60;
     bool enableAudio = true;
@@ -399,6 +503,8 @@ int main(int argc, char* argv[]) {
             desktopMode = true;
         } else if (a == "--offscreen" && i + 1 < argc) {
             offscreenDir = expandHome(argv[++i]);
+        } else if (a == "--mouse-port" && i + 1 < argc) {
+            mousePort = std::atoi(argv[++i]);
         } else if (a == "--width" && i + 1 < argc) {
             offWidth = std::atoi(argv[++i]);
         } else if (a == "--height" && i + 1 < argc) {
@@ -462,7 +568,7 @@ int main(int argc, char* argv[]) {
               << ", " << scene.images.size() << " image(s), " << scene.particles.size() << " particle system(s))\n";
 
     if (!offscreenDir.empty()) {
-        return runOffscreenMode(scene, offscreenDir, offWidth, offHeight, fps, enableAudio);
+        return runOffscreenMode(scene, offscreenDir, offWidth, offHeight, fps, enableAudio, mousePort);
     }
 
     WallpaperWindow win(scene, fps, enableAudio, screenshotPath);

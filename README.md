@@ -37,7 +37,10 @@ Open-source C++20 / OpenGL 3.3 renderer for **Wallpaper Engine Scene** wallpaper
   - Parses `.mdl` (`MDLV0016` / `MDLV0023`, 16-bit & 32-bit indices, up to 128 bones) for both 2D GPU-skinned puppet meshes (`loop` / `mirror` / `single` animation layers) and 3D perspective meshes with depth testing.
   - Supports 3D perspective cameras (`"camera"` nodes and `fov` / `nearz` / `farz`), 3D Euler transforms, and orthographic 2D scenes.
 - **SceneScript Runtime (脚本运行时)**:
-  - Embedded Qt6 `QJSEngine` runtime supporting `Vec2`, `Vec3`, `WEMath`, `shared`, `scriptProperties`, `engine.userProperties`, audio buffers, and parent-child transform propagation.
+  - Embedded Qt6 `QJSEngine` runtime supporting `Vec2`, `Vec3`, `WEMath`, `shared`, `scriptProperties`, `engine.userProperties`, audio buffers, cursor events (`cursorDown` / `cursorUp` / `cursorMove`), and parent-child transform propagation.
+- **Mouse Interaction & Parallax (鼠标互动与视差)**:
+  - Real-time cursor tracking & left-click/drag support in both window/desktop mode and headless `--offscreen --mouse-port` mode (driving `g_PointerPosition`, `g_ParallaxPosition`, `cameraParallax`, `depthparallax`, and interactive SceneScripts).
+  - Passive Qt Quick `HoverHandler` / `PointHandler` capture in the KDE Plasma 6 plugin — preserves native desktop icons and right-click context menu.
 - **Media, Text & Particles (媒体、时钟与粒子)**:
   - Static images, FFmpeg hardware-agnostic video textures (capped at ≤1080p for GPU efficiency), and direct LZ4 RGBA8888 `.tex` spritesheet decoding.
   - Text & real-time clock/date/weekday layers.

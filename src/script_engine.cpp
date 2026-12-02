@@ -181,7 +181,10 @@ std::string wrapSceneScript(const std::string& rawCode) {
         << "  }\n"
         << "  return {\n"
         << "    init: (typeof init === 'function') ? init : null,\n"
-        << "    update: (typeof update === 'function') ? update : null\n"
+        << "    update: (typeof update === 'function') ? update : null,\n"
+        << "    cursorDown: (typeof cursorDown === 'function') ? cursorDown : null,\n"
+        << "    cursorUp: (typeof cursorUp === 'function') ? cursorUp : null,\n"
+        << "    cursorMove: (typeof cursorMove === 'function') ? cursorMove : null\n"
         << "  };\n"
         << "})";
     return oss.str();
@@ -316,6 +319,9 @@ void SceneScriptEngine::init(const SceneData& scene) {
         csItem.propName = sb.propName;
         csItem.initFn = mod.property("init");
         csItem.updateFn = mod.property("update");
+        csItem.cursorDownFn = mod.property("cursorDown");
+        csItem.cursorUpFn = mod.property("cursorUp");
+        csItem.cursorMoveFn = mod.property("cursorMove");
 
         if (csItem.initFn.isCallable()) {
             QJSValue curVal = readPropAsJS(nodes_[sb.objectId], sb.propName);
@@ -384,7 +390,7 @@ void SceneScriptEngine::writeJSToProp(LiveNodeState& node, const std::string& pr
     }
 }
 
-void SceneScriptEngine::update(double dt, double elapsedTime, const AudioSpectrum& audio, float pointerX, float pointerY) {
+void SceneScriptEngine::update(double dt, double elapsedTime, const AudioSpectrum& audio, float pointerX, float pointerY, bool pointerDown) {
     if (!js_ || compiledScripts_.empty()) return;
 
     jsEngineObj_.setProperty("frametime", dt);
@@ -395,6 +401,27 @@ void SceneScriptEngine::update(double dt, double elapsedTime, const AudioSpectru
     QJSValue cwp = jsInputObj_.property("cursorWorldPosition");
     cwp.setProperty("x", (double)pointerX * orthoW_);
     cwp.setProperty("y", (double)pointerY * orthoH_);
+    jsInputObj_.setProperty("cursorLeftDown", pointerDown);
+
+    bool pressedEdge = (pointerDown && !prevPointerDown_);
+    bool releasedEdge = (!pointerDown && prevPointerDown_);
+    bool moved = (std::abs(pointerX - prevPointerX_) > 1e-4f || std::abs(pointerY - prevPointerY_) > 1e-4f);
+    if (pressedEdge || releasedEdge || moved) {
+        QJSValue evt = js_->newObject();
+        evt.setProperty("worldPosition", jsVec3Ctor_.callAsConstructor({(double)pointerX * orthoW_, (double)pointerY * orthoH_, 0.0}));
+        evt.setProperty("screenPosition", jsVec2Ctor_.callAsConstructor({(double)pointerX, (double)pointerY}));
+        evt.setProperty("x", (double)pointerX);
+        evt.setProperty("y", (double)pointerY);
+        for (auto& cs : compiledScripts_) {
+            if (cs.failed) continue;
+            if (pressedEdge && cs.cursorDownFn.isCallable()) cs.cursorDownFn.call({evt});
+            if (releasedEdge && cs.cursorUpFn.isCallable()) cs.cursorUpFn.call({evt});
+            if (moved && cs.cursorMoveFn.isCallable()) cs.cursorMoveFn.call({evt});
+        }
+    }
+    prevPointerDown_ = pointerDown;
+    prevPointerX_ = pointerX;
+    prevPointerY_ = pointerY;
 
     uploadAudioArray(jsAudio16_, audio.left16, audio.right16);
     uploadAudioArray(jsAudio32_, audio.left32, audio.right32);

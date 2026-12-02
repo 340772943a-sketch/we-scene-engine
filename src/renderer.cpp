@@ -649,11 +649,16 @@ void SceneRenderer::render(
     const AudioSpectrum& audio,
     float pointerX,
     float pointerY,
-    GLuint targetFbo)
+    GLuint targetFbo,
+    bool pointerDown)
 {
     elapsedTime_ += dt;
+    float ptrLerp = std::clamp((float)dt * 8.0f, 0.0f, 1.0f);
+    smoothPtrX_ += (pointerX - smoothPtrX_) * ptrLerp;
+    smoothPtrY_ += (pointerY - smoothPtrY_) * ptrLerp;
+
     if (scriptEngine_.hasScripts()) {
-        scriptEngine_.update(dt, elapsedTime_, audio, pointerX, pointerY);
+        scriptEngine_.update(dt, elapsedTime_, audio, pointerX, pointerY, pointerDown);
     }
     textures_.updateVideos(dt, gl);
     ensureFbos(gl, viewWidth_, viewHeight_);
@@ -669,8 +674,14 @@ void SceneRenderer::render(
     // 2 & 3. Render images, particles, and text/clock layers interleaved in scene.json order
     float viewProjMat[16];
     if (scene_.general.isPerspective) {
+        Vec3 camEye = scene_.general.cameraEye;
+        if (scene_.general.cameraParallax) {
+            float pScale = scene_.general.cameraParallaxAmount * scene_.general.cameraParallaxMouseInfluence;
+            camEye.x += (smoothPtrX_ - 0.5f) * pScale * 0.5f;
+            camEye.y += (smoothPtrY_ - 0.5f) * pScale * 0.5f;
+        }
         float viewMat[16], projMat[16];
-        makeLookAtRowMajor(viewMat, scene_.general.cameraEye, scene_.general.cameraCenter, scene_.general.cameraUp);
+        makeLookAtRowMajor(viewMat, camEye, scene_.general.cameraCenter, scene_.general.cameraUp);
         float aspect = (float)fboWidth_ / std::max(1.0f, (float)fboHeight_);
         makePerspectiveRowMajor(projMat, scene_.general.fov, aspect, scene_.general.nearZ, scene_.general.farZ);
         mat4Mul(viewProjMat, projMat, viewMat);
@@ -1034,7 +1045,7 @@ void SceneRenderer::render(
             gl->glViewport(0, 0, fboWidth_, fboHeight_);
             gl->glDisable(GL_BLEND);
 
-            bindUniformsForPass(gl, pass, pingPong_[srcIdx].tex, fboWidth_, fboHeight_, (float)dt, audio, pointerX, pointerY);
+            bindUniformsForPass(gl, pass, pingPong_[srcIdx].tex, fboWidth_, fboHeight_, (float)dt, audio, smoothPtrX_, smoothPtrY_);
             gl->glBindVertexArray(quadVao_);
             gl->glDrawArrays(GL_TRIANGLES, 0, 6);
             srcIdx = dstIdx;
@@ -1125,6 +1136,16 @@ void SceneRenderer::render(
     }
     float uvOffX = (1.0f - uvScaleX) * 0.5f;
     float uvOffY = (1.0f - uvScaleY) * 0.5f;
+    if (scene_.general.cameraParallax && !scene_.general.isPerspective) {
+        float pStrength = std::clamp(scene_.general.cameraParallaxAmount * scene_.general.cameraParallaxMouseInfluence, 0.0f, 1.0f);
+        float margin = 0.04f * pStrength;
+        uvScaleX *= (1.0f - margin);
+        uvScaleY *= (1.0f - margin);
+        uvOffX = (1.0f - uvScaleX) * 0.5f + (smoothPtrX_ - 0.5f) * margin;
+        uvOffY = (1.0f - uvScaleY) * 0.5f + (smoothPtrY_ - 0.5f) * margin;
+        uvOffX = std::clamp(uvOffX, 0.0f, std::max(0.0f, 1.0f - uvScaleX));
+        uvOffY = std::clamp(uvOffY, 0.0f, std::max(0.0f, 1.0f - uvScaleY));
+    }
 
     gl->glUseProgram(progBloomCombine_);
     gl->glActiveTexture(GL_TEXTURE0);

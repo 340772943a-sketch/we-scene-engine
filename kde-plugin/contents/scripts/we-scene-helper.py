@@ -198,7 +198,7 @@ def stop_screen(screen: str):
             pass
 
 
-def cmd_start(wallpaper_path: str, fps: str, audio: str, props_b64: str, screen: str, width: str = "1920", height: str = "1080"):
+def cmd_start(wallpaper_path: str, fps: str, audio: str, props_b64: str, screen: str, width: str = "1920", height: str = "1080", mouse_port: str = "0"):
     stop_screen(screen)
     wallpaper_path = os.path.expanduser(wallpaper_path)
     if not wallpaper_path or not os.path.exists(wallpaper_path):
@@ -239,6 +239,12 @@ def cmd_start(wallpaper_path: str, fps: str, audio: str, props_b64: str, screen:
     ]
     if str(audio) in ("0", "false", "False"):
         cmd.append("--no-audio")
+    try:
+        mp = int(mouse_port or "0")
+        if mp > 0:
+            cmd.extend(["--mouse-port", str(mp)])
+    except Exception:
+        pass
 
     log_file = open(f"/tmp/we-scene-engine-{safe}.log", "ab")
     proc = subprocess.Popen(
@@ -267,7 +273,8 @@ def main():
     elif mode == "--start" and len(sys.argv) >= 7:
         w = sys.argv[7] if len(sys.argv) >= 8 else "1920"
         h = sys.argv[8] if len(sys.argv) >= 9 else "1080"
-        cmd_start(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6], w, h)
+        mp = sys.argv[9] if len(sys.argv) >= 10 else "0"
+        cmd_start(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6], w, h, mp)
     elif mode == "--stop" and len(sys.argv) >= 3:
         stop_screen(sys.argv[2])
 

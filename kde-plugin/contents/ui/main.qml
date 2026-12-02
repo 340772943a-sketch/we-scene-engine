@@ -13,10 +13,37 @@ WallpaperItem {
     readonly property string screenName: (typeof Screen !== "undefined" && Screen.name) ? Screen.name : "default"
     readonly property string safeScreen: screenName.replace(/[^A-Za-z0-9_-]/g, "_")
     readonly property string shmFrameUrl: "file:///dev/shm/we-scene-" + safeScreen + "/frame.bmp"
+    readonly property int mousePort: {
+        var h = 0;
+        for (var i = 0; i < safeScreen.length; ++i) {
+            h = ((h * 31) + safeScreen.charCodeAt(i)) & 0x7fffffff;
+        }
+        return 49152 + (h % 10000);
+    }
 
     property int frameTick: 0
     property bool frontIsA: true
     property bool loadingBack: false
+    property real lastSentX: -1
+    property real lastSentY: -1
+    property int lastSentDown: -1
+    property double lastSendMs: 0
+
+    function sendPointer(nx, ny, down, force) {
+        var now = Date.now();
+        if (!force && (now - lastSendMs) < 30) return;
+        var cx = Math.max(0, Math.min(1, nx));
+        var cy = Math.max(0, Math.min(1, ny));
+        var d = down ? 1 : 0;
+        if (!force && Math.abs(cx - lastSentX) < 0.002 && Math.abs(cy - lastSentY) < 0.002 && d === lastSentDown) return;
+        lastSentX = cx;
+        lastSentY = cy;
+        lastSentDown = d;
+        lastSendMs = now;
+        var xhr = new XMLHttpRequest();
+        xhr.open("GET", "http://127.0.0.1:" + root.mousePort + "/m?x=" + cx.toFixed(4) + "&y=" + cy.toFixed(4) + "&d=" + d);
+        xhr.send();
+    }
 
     function shellQuote(s) {
         return "'" + String(s).replace(/'/g, "'\\''") + "'";
@@ -79,6 +106,35 @@ WallpaperItem {
         }
     }
 
+    // Passive pointer handlers: observe desktop hover & left-drag without ever
+    // intercepting right-click context menu or desktop icon clicks.
+    HoverHandler {
+        id: hoverHandler
+        onPointChanged: {
+            if (root.width > 0 && root.height > 0) {
+                root.sendPointer(point.position.x / root.width, 1.0 - point.position.y / root.height, leftPressHandler.active, false);
+            }
+        }
+    }
+
+    PointHandler {
+        id: leftPressHandler
+        acceptedButtons: Qt.LeftButton
+        grabPermissions: PointerHandler.TakeOverForbidden
+        onActiveChanged: {
+            if (root.width > 0 && root.height > 0) {
+                var px = active ? point.position.x : hoverHandler.point.position.x;
+                var py = active ? point.position.y : hoverHandler.point.position.y;
+                root.sendPointer(px / root.width, 1.0 - py / root.height, active, true);
+            }
+        }
+        onPointChanged: {
+            if (active && root.width > 0 && root.height > 0) {
+                root.sendPointer(point.position.x / root.width, 1.0 - point.position.y / root.height, true, false);
+            }
+        }
+    }
+
     Timer {
         id: frameTimer
         interval: Math.max(16, Math.round(1000 / Math.max(1, root.configuration.Fps || 30)))
@@ -132,7 +188,8 @@ WallpaperItem {
             + " " + shellQuote(propsB64)
             + " " + shellQuote(screenName)
             + " " + w
-            + " " + h;
+            + " " + h
+            + " " + root.mousePort;
         execSource.run(cmd);
     }
 
