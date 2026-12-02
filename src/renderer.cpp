@@ -876,7 +876,10 @@ void SceneRenderer::render(
                     rp.system.setRuntimeTransform(n->worldVisible, n->worldOrigin, n->worldScale, n->worldAngles);
                 }
             }
-            rp.system.update((float)dt, audio);
+            rp.system.update((float)dt, audio,
+                             pointerX * (float)scene_.general.orthoWidth,
+                             pointerY * (float)scene_.general.orthoHeight,
+                             !scene_.general.isPerspective);
             const auto& inst = rp.system.instances();
             if (inst.empty()) continue;
 

@@ -178,9 +178,12 @@ std::string transpileWeGlsl(
     static const std::regex endifRe(R"(^\s*#\s*endif\b)");
     static const std::regex mainOpenRe(R"(\bvoid\s+main\s*\(\s*\)\s*\{)");
     static const std::regex vtcWordRe(R"(\bv_TexCoord\b)");
+    static const std::regex vec4DeclRe(R"(\bvec4\s+([A-Za-z_][A-Za-z0-9_]*)\b)");
+    static const std::regex vec2AssignRe(R"(^(\s*vec2\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*)([A-Za-z_][A-Za-z0-9_]*)(\s*[*+\-/].*)$)");
 
     int ifDepth = 0;
     bool injectedLocalTc = false;
+    std::set<std::string> vec4Vars;
     while (std::getline(iss, line)) {
         if (std::regex_search(line, ifStartRe)) {
             ++ifDepth;
@@ -190,6 +193,15 @@ std::string transpileWeGlsl(
                 continue;
             }
             --ifDepth;
+        }
+
+        if (std::smatch vm; std::regex_search(line, vm, vec4DeclRe)) {
+            vec4Vars.insert(vm[1].str());
+        }
+        if (std::smatch am; std::regex_match(line, am, vec2AssignRe)) {
+            if (vec4Vars.count(am[2].str())) {
+                line = am[1].str() + am[2].str() + ".xy" + am[3].str();
+            }
         }
 
         if (isVertex) {

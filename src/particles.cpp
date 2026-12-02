@@ -34,17 +34,9 @@ void ParticleSystem::init(const ParticleObjectDef& def) {
     rng_.seed(1337u + (unsigned)def.id * 7919u);
 
     const auto& pj = def.particleJson;
-    // Skip cursor-locked trail emitters (e.g. Trails 2 with controlpoint[0].flags & 1 or zero-radius rope emitter)
-    // so they don't pile up into a stationary glowing dot in the center of the wallpaper.
-    bool cursorLocked = false;
     if (pj.contains("controlpoint") && pj["controlpoint"].is_array() && !pj["controlpoint"].empty()) {
         int cpFlags = jInt(pj["controlpoint"][0], "flags", 0);
-        if ((cpFlags & 1) != 0) cursorLocked = true;
-    }
-    if (cursorLocked) {
-        disabledCursorLocked_ = true;
-        def_.visible = false;
-        return;
+        if ((cpFlags & 1) != 0) isCursorLocked_ = true;
     }
 
     maxCount_ = jInt(pj, "maxcount", 200);
@@ -146,16 +138,19 @@ void ParticleSystem::init(const ParticleObjectDef& def) {
         if (rname == "spritetrail") {
             isSpriteTrail_ = true;
             trailLength_ = jFloat(r, "length", 0.02f);
-        } else if (rname == "ropetrail" || rname == "rope") {
+        } else if (rname == "rope") {
+            isRope_ = true;
+            trailLength_ = jFloat(r, "length", 10.0f);
+        } else if (rname == "ropetrail") {
             isRopeTrail_ = true;
             trailLength_ = jFloat(r, "length", 10.0f);
             ropeSegments_ = std::clamp(jInt(r, "segments", 16), 4, 24);
         }
     }
 
-    // Pre-warm simulation if starttime > 0
+    // Pre-warm simulation if starttime > 0 (skip for cursor-locked trails so nothing piles up before cursor moves)
     float startTime = jFloat(pj, "starttime", 0.0f);
-    if (startTime > 0.0f) {
+    if (startTime > 0.0f && !isCursorLocked_) {
         AudioSpectrum silent{};
         int steps = isRopeTrail_ ? std::min(300, std::max(60, (int)(startTime * 2.0f))) : std::min(120, (int)(startTime * 20.0f));
         float stepDt = std::min(0.1f, startTime / std::max(1, steps));
@@ -165,9 +160,17 @@ void ParticleSystem::init(const ParticleObjectDef& def) {
     }
 }
 
-void ParticleSystem::spawnOne() {
+void ParticleSystem::spawnOne(const Vec3* overrideLocalPos) {
     Particle p;
-    if (isBoxEmitter_) {
+    if (overrideLocalPos) {
+        p.pos = *overrideLocalPos;
+        if (emitDistMax_ > 0.0f) {
+            float angle = randRange(0.0f, kTwoPi);
+            float r = randRange(emitDistMin_, emitDistMax_);
+            p.pos.x += std::cos(angle) * r;
+            p.pos.y += std::sin(angle) * r;
+        }
+    } else if (isBoxEmitter_) {
         p.pos = {
             randRange(-emitBoxMax_.x, emitBoxMax_.x),
             randRange(-emitBoxMax_.y, emitBoxMax_.y),
@@ -207,30 +210,58 @@ void ParticleSystem::spawnOne() {
     particles_.push_back(std::move(p));
 }
 
-void ParticleSystem::update(float dt, const AudioSpectrum& audio) {
+void ParticleSystem::update(float dt, const AudioSpectrum& audio, float cursorWorldX, float cursorWorldY, bool hasCursor) {
     if (!def_.visible) {
         instances_.clear();
         return;
     }
     dt = std::clamp(dt, 0.0f, 0.1f);
 
-    float rateMult = def_.overrideRate;
-    if (def_.rateAudioScript.enabled) {
-        int f = std::clamp(def_.rateAudioScript.frequency, 0, 15);
-        float avg = 0.5f * (audio.left16[f] + audio.right16[f]);
-        float delta = avg - def_.rateAudioScript.smoothState;
-        def_.rateAudioScript.smoothState += delta * std::min(1.0f, dt * def_.rateAudioScript.smoothing);
-        def_.rateAudioScript.smoothState = std::clamp(def_.rateAudioScript.smoothState, 0.0f, 1.0f);
-        float valDelta = def_.rateAudioScript.maxValue - def_.rateAudioScript.minValue;
-        rateMult = def_.rateAudioScript.baseValue * (def_.rateAudioScript.smoothState * valDelta + def_.rateAudioScript.minValue);
-    }
+    if (isCursorLocked_) {
+        if (hasCursor) {
+            float invSx = (std::abs(def_.scale.x) > 1e-4f) ? (1.0f / def_.scale.x) : 1.0f;
+            float invSy = (std::abs(def_.scale.y) > 1e-4f) ? (1.0f / def_.scale.y) : 1.0f;
+            Vec3 localCursor{(cursorWorldX - def_.origin.x) * invSx, (cursorWorldY - def_.origin.y) * invSy, 0.0f};
+            if (!cursorInitialized_) {
+                lastCursorLocal_ = localCursor;
+                cursorInitialized_ = true;
+            } else {
+                float dx = localCursor.x - lastCursorLocal_.x;
+                float dy = localCursor.y - lastCursorLocal_.y;
+                float moveDist = std::sqrt(dx * dx + dy * dy);
+                if (moveDist > 2.0f) {
+                    int steps = std::clamp((int)std::ceil(moveDist / 14.0f), 1, 8);
+                    for (int s = 1; s <= steps; ++s) {
+                        float t = (float)s / (float)steps;
+                        Vec3 pt{lastCursorLocal_.x + dx * t, lastCursorLocal_.y + dy * t, 0.0f};
+                        if ((int)particles_.size() >= maxCount_ && !particles_.empty()) {
+                            particles_.erase(particles_.begin());
+                        }
+                        spawnOne(&pt);
+                    }
+                    lastCursorLocal_ = localCursor;
+                }
+            }
+        }
+    } else {
+        float rateMult = def_.overrideRate;
+        if (def_.rateAudioScript.enabled) {
+            int f = std::clamp(def_.rateAudioScript.frequency, 0, 15);
+            float avg = 0.5f * (audio.left16[f] + audio.right16[f]);
+            float delta = avg - def_.rateAudioScript.smoothState;
+            def_.rateAudioScript.smoothState += delta * std::min(1.0f, dt * def_.rateAudioScript.smoothing);
+            def_.rateAudioScript.smoothState = std::clamp(def_.rateAudioScript.smoothState, 0.0f, 1.0f);
+            float valDelta = def_.rateAudioScript.maxValue - def_.rateAudioScript.minValue;
+            rateMult = def_.rateAudioScript.baseValue * (def_.rateAudioScript.smoothState * valDelta + def_.rateAudioScript.minValue);
+        }
 
-    emitAccum_ += emitRate_ * rateMult * dt;
-    while (emitAccum_ >= 1.0f && (int)particles_.size() < maxCount_) {
-        spawnOne();
-        emitAccum_ -= 1.0f;
+        emitAccum_ += emitRate_ * rateMult * dt;
+        while (emitAccum_ >= 1.0f && (int)particles_.size() < maxCount_) {
+            spawnOne();
+            emitAccum_ -= 1.0f;
+        }
+        if ((int)particles_.size() >= maxCount_) emitAccum_ = 0.0f;
     }
-    if ((int)particles_.size() >= maxCount_) emitAccum_ = 0.0f;
 
     // Audio boost for vortex
     float vortexAudioFactor = 1.0f;
@@ -325,7 +356,40 @@ void ParticleSystem::update(float dt, const AudioSpectrum& audio) {
 
     // Build GPU instance buffer
     instances_.clear();
-    if (isRopeTrail_) {
+    if (isRope_) {
+        if (particles_.size() >= 2) {
+            instances_.reserve(particles_.size() - 1);
+            float scaleMax = std::max(std::abs(def_.scale.x), std::abs(def_.scale.y));
+            for (size_t i = 0; i + 1 < particles_.size(); ++i) {
+                const auto& p0 = particles_[i];
+                const auto& p1 = particles_[i + 1];
+                float x0 = def_.origin.x + p0.pos.x * def_.scale.x;
+                float y0 = def_.origin.y + p0.pos.y * def_.scale.y;
+                float x1 = def_.origin.x + p1.pos.x * def_.scale.x;
+                float y1 = def_.origin.y + p1.pos.y * def_.scale.y;
+                float dx = x1 - x0;
+                float dy = y1 - y0;
+                float segLen = std::sqrt(dx * dx + dy * dy);
+                if (segLen < 0.5f || segLen > 600.0f) continue;
+
+                float ageFade = std::clamp(1.0f - (p1.age / std::max(0.05f, p1.lifetime)), 0.0f, 1.0f);
+                float thickness = std::max(6.0f, p1.size * scaleMax * (0.35f + 0.65f * ageFade) * 2.2f);
+                ParticleInstance inst;
+                inst.pos[0] = (x0 + x1) * 0.5f;
+                inst.pos[1] = (y0 + y1) * 0.5f;
+                inst.pos[2] = def_.origin.z;
+                // Align vertical trail textures (e.g. 流星.png) along the rope tangent
+                inst.size[0] = thickness;
+                inst.size[1] = segLen + thickness * 0.6f;
+                inst.rot = std::atan2(dy, dx) - 1.5707963f;
+                inst.color[0] = p1.color.x;
+                inst.color[1] = p1.color.y;
+                inst.color[2] = p1.color.z;
+                inst.color[3] = std::clamp(std::min(p0.alpha, p1.alpha), 0.0f, 1.0f);
+                instances_.push_back(inst);
+            }
+        }
+    } else if (isRopeTrail_) {
         instances_.reserve(particles_.size() * (size_t)std::max(1, ropeSegments_ - 1));
         for (const auto& p : particles_) {
             if (p.trail.size() < 2) continue;

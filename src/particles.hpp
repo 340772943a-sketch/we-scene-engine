@@ -18,9 +18,9 @@ struct ParticleInstance {
 class ParticleSystem {
 public:
     void init(const ParticleObjectDef& def);
-    void update(float dt, const AudioSpectrum& audio);
+    void update(float dt, const AudioSpectrum& audio, float cursorWorldX = 0.0f, float cursorWorldY = 0.0f, bool hasCursor = false);
     void setRuntimeTransform(bool visible, const Vec3& origin, const Vec3& scale, const Vec3& angles) {
-        if (!disabledCursorLocked_) def_.visible = visible;
+        def_.visible = visible;
         def_.origin = origin;
         def_.scale = scale;
         def_.angles = angles;
@@ -45,7 +45,7 @@ private:
         float trailTimer = 0.0f;
     };
 
-    void spawnOne();
+    void spawnOne(const Vec3* overrideLocalPos = nullptr);
     float randRange(float a, float b);
 
     ParticleObjectDef def_;
@@ -87,7 +87,10 @@ private:
     Vec2 vortexAudioBounds_{0.0f, 1.0f};
     bool isSpriteTrail_ = false;
     bool isRopeTrail_ = false;
-    bool disabledCursorLocked_ = false;
+    bool isRope_ = false;
+    bool isCursorLocked_ = false;
+    bool cursorInitialized_ = false;
+    Vec3 lastCursorLocal_{0, 0, 0};
     float trailLength_ = 0.02f;
     int ropeSegments_ = 16;
 
