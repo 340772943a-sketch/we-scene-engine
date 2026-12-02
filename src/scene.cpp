@@ -456,14 +456,18 @@ bool loadScene(
 
                     // Skip multi-FBO effects that require custom named render targets (e.g. cursorripple, multi-pass blur)
                     // so they don't overwrite the ping-pong color buffer with intermediate simulation/downsample data.
-                    bool hasCustomTarget = false;
+                    std::string customTargetName;
                     for (const auto& ep : effJson["passes"]) {
                         if (ep.is_object() && ep.contains("target") && ep["target"].is_string() && !ep["target"].get<std::string>().empty()) {
-                            hasCustomTarget = true;
+                            customTargetName = ep["target"].get<std::string>();
                             break;
                         }
                     }
-                    if (hasCustomTarget) continue;
+                    if (!customTargetName.empty()) {
+                        std::cerr << "[Unsupported] Skipping multi-target effect \"" << eff.file
+                                  << "\" on \"" << img.name << "\" (custom render target \"" << customTargetName << "\")\n";
+                        continue;
+                    }
 
                     const auto& scenePasses = effObj.contains("passes") && effObj["passes"].is_array() ? effObj["passes"] : nlohmann::json::array();
 

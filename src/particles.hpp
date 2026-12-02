@@ -39,8 +39,10 @@ private:
         float rot = 0.0f;
         float angVel = 0.0f;
         Vec3 color{1, 1, 1};
+        Vec3 baseColor{1, 1, 1};
         float baseAlpha = 1.0f;
         float alpha = 1.0f;
+        float phase = 0.0f;
         std::vector<Vec2> trail;
         float trailTimer = 0.0f;
     };
@@ -73,6 +75,16 @@ private:
     float fadeInTime_ = 0.5f, fadeOutTime_ = 0.5f;
     bool hasSizeChange_ = false;
     float sizeStart_ = 1.0f, sizeEnd_ = 1.0f;
+    bool hasColorChange_ = false;
+    Vec3 colorStart_{1, 1, 1}, colorEnd_{1, 1, 1};
+    bool hasOscAlpha_ = false;
+    float oscAlphaFreq_ = 2.0f, oscAlphaScaleMin_ = 0.0f, oscAlphaScaleMax_ = 1.0f;
+    bool hasOscSize_ = false;
+    float oscSizeFreq_ = 2.0f, oscSizeScaleMin_ = 0.5f, oscSizeScaleMax_ = 1.5f;
+    bool hasOscPos_ = false;
+    float oscPosFreq_ = 1.5f, oscPosScale_ = 20.0f;
+    bool hasTurbulence_ = false;
+    float turbSpeed_ = 30.0f, turbScale_ = 0.01f;
     bool hasAttract_ = false;
     Vec3 attractOrigin_{0, 0, 0};
     float attractScale_ = 0.0f;

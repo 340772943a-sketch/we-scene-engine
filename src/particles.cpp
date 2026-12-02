@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iostream>
 
 namespace we {
 
@@ -110,6 +111,34 @@ void ParticleSystem::init(const ParticleObjectDef& def) {
                 hasSizeChange_ = true;
                 sizeStart_ = jFloat(op, "startvalue", 1.0f);
                 sizeEnd_ = jFloat(op, "endvalue", 1.0f);
+            } else if (n == "colorchange") {
+                hasColorChange_ = true;
+                if (op.contains("startvalue")) colorStart_ = parseWeVec3(op["startvalue"], {1, 1, 1});
+                if (op.contains("endvalue")) colorEnd_ = parseWeVec3(op["endvalue"], {1, 1, 1});
+                if (colorStart_.x > 1.0f || colorStart_.y > 1.0f || colorStart_.z > 1.0f) {
+                    colorStart_.x /= 255.0f; colorStart_.y /= 255.0f; colorStart_.z /= 255.0f;
+                }
+                if (colorEnd_.x > 1.0f || colorEnd_.y > 1.0f || colorEnd_.z > 1.0f) {
+                    colorEnd_.x /= 255.0f; colorEnd_.y /= 255.0f; colorEnd_.z /= 255.0f;
+                }
+            } else if (n == "oscillatealpha") {
+                hasOscAlpha_ = true;
+                oscAlphaFreq_ = jFloat(op, "frequencymin", jFloat(op, "frequency", 2.0f));
+                oscAlphaScaleMin_ = jFloat(op, "scalemin", 0.2f);
+                oscAlphaScaleMax_ = jFloat(op, "scalemax", 1.0f);
+            } else if (n == "oscillatesize") {
+                hasOscSize_ = true;
+                oscSizeFreq_ = jFloat(op, "frequencymin", jFloat(op, "frequency", 2.0f));
+                oscSizeScaleMin_ = jFloat(op, "scalemin", 0.5f);
+                oscSizeScaleMax_ = jFloat(op, "scalemax", 1.5f);
+            } else if (n == "oscillateposition") {
+                hasOscPos_ = true;
+                oscPosFreq_ = jFloat(op, "frequencymin", jFloat(op, "frequency", 1.5f));
+                oscPosScale_ = jFloat(op, "scalemax", jFloat(op, "scalemin", 25.0f));
+            } else if (n == "turbulence") {
+                hasTurbulence_ = true;
+                turbSpeed_ = jFloat(op, "speedmax", jFloat(op, "speedmin", 40.0f));
+                turbScale_ = jFloat(op, "scale", 0.01f);
             } else if (n == "controlpointattract") {
                 hasAttract_ = true;
                 if (op.contains("origin")) attractOrigin_ = parseWeVec3(op["origin"], {0, 0, 0});
@@ -128,6 +157,8 @@ void ParticleSystem::init(const ParticleObjectDef& def) {
                 if (op.contains("audioprocessingbounds")) {
                     vortexAudioBounds_ = parseWeVec2(op["audioprocessingbounds"], {0.0f, 1.0f});
                 }
+            } else if (!n.empty()) {
+                std::cerr << "[Unsupported] Particle \"" << def.name << "\": unsupported operator \"" << n << "\"\n";
             }
         }
     }
@@ -145,6 +176,8 @@ void ParticleSystem::init(const ParticleObjectDef& def) {
             isRopeTrail_ = true;
             trailLength_ = jFloat(r, "length", 10.0f);
             ropeSegments_ = std::clamp(jInt(r, "segments", 16), 4, 24);
+        } else if (!rname.empty() && rname != "sprite") {
+            std::cerr << "[Unsupported] Particle \"" << def.name << "\": unsupported renderer \"" << rname << "\"\n";
         }
     }
 
@@ -202,6 +235,8 @@ void ParticleSystem::spawnOne(const Vec3* overrideLocalPos) {
         p.color.y *= def_.overrideColor.y;
         p.color.z *= def_.overrideColor.z;
     }
+    p.baseColor = p.color;
+    p.phase = randRange(0.0f, kTwoPi);
     p.baseAlpha = randRange(alphaMin_, alphaMax_) * def_.overrideAlpha;
     p.alpha = p.baseAlpha;
     if (isRopeTrail_) {
@@ -308,6 +343,17 @@ void ParticleSystem::update(float dt, const AudioSpectrum& audio, float cursorWo
             }
         }
 
+        // Turbulence & position oscillation
+        if (hasTurbulence_) {
+            float tx = std::sin(p.pos.y * turbScale_ + p.age * 1.7f + p.phase);
+            float ty = std::cos(p.pos.x * turbScale_ + p.age * 1.3f + p.phase);
+            p.vel.x += tx * turbSpeed_ * dt;
+            p.vel.y += ty * turbSpeed_ * dt;
+        }
+        if (hasOscPos_) {
+            p.pos.x += std::sin(p.age * oscPosFreq_ + p.phase) * oscPosScale_ * dt;
+        }
+
         // Drag + integrate
         float damp = std::exp(-drag_ * dt);
         p.vel.x *= damp;
@@ -333,22 +379,38 @@ void ParticleSystem::update(float dt, const AudioSpectrum& audio, float cursorWo
         p.angVel *= std::max(0.0f, 1.0f - angDrag_ * dt);
         p.rot += p.angVel * dt;
 
-        // Size change
+        // Size & color change
+        float sizeMul = 1.0f;
         if (hasSizeChange_) {
-            float s = sizeStart_ + (sizeEnd_ - sizeStart_) * lifeT;
-            p.size = p.baseSize * s;
+            sizeMul *= sizeStart_ + (sizeEnd_ - sizeStart_) * lifeT;
+        }
+        if (hasOscSize_) {
+            float s = 0.5f + 0.5f * std::sin(p.age * oscSizeFreq_ + p.phase);
+            sizeMul *= (oscSizeScaleMin_ + (oscSizeScaleMax_ - oscSizeScaleMin_) * s);
+        }
+        if (hasSizeChange_ || hasOscSize_) {
+            p.size = p.baseSize * sizeMul;
+        }
+        if (hasColorChange_) {
+            p.color.x = p.baseColor.x * (colorStart_.x + (colorEnd_.x - colorStart_.x) * lifeT);
+            p.color.y = p.baseColor.y * (colorStart_.y + (colorEnd_.y - colorStart_.y) * lifeT);
+            p.color.z = p.baseColor.z * (colorStart_.z + (colorEnd_.z - colorStart_.z) * lifeT);
         }
 
-        // Alpha fade
+        // Alpha fade & oscillation
+        float alphaMul = 1.0f;
         if (hasAlphaFade_) {
-            float a = 1.0f;
             if (fadeInTime_ > 0.001f && lifeT < fadeInTime_) {
-                a = lifeT / fadeInTime_;
+                alphaMul = lifeT / fadeInTime_;
             } else if (fadeOutTime_ < 0.999f && lifeT > fadeOutTime_) {
-                a = (1.0f - lifeT) / (1.0f - fadeOutTime_);
+                alphaMul = (1.0f - lifeT) / (1.0f - fadeOutTime_);
             }
-            p.alpha = p.baseAlpha * std::clamp(a, 0.0f, 1.0f);
         }
+        if (hasOscAlpha_) {
+            float s = 0.5f + 0.5f * std::sin(p.age * oscAlphaFreq_ + p.phase);
+            alphaMul *= (oscAlphaScaleMin_ + (oscAlphaScaleMax_ - oscAlphaScaleMin_) * s);
+        }
+        p.alpha = p.baseAlpha * std::clamp(alphaMul, 0.0f, 1.0f);
 
         particles_[writeIdx++] = p;
     }

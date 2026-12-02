@@ -122,7 +122,14 @@ var engine = {
         if (res === 32) return _weAudio32;
         return _weAudio16;
     },
-    isRunningInEditor: function() { return false; }
+    isRunningInEditor: function() { return false; },
+    isScreensaver: function() { return false; }
+};
+
+var MediaPlaybackEvent = {
+    PLAYBACK_PLAYING: 0,
+    PLAYBACK_PAUSED: 1,
+    PLAYBACK_STOPPED: 2
 };
 
 var input = {
@@ -133,21 +140,47 @@ var input = {
 
 var _weLayersByName = {};
 var _weDummyVideoTex = { play: function() {}, pause: function() {}, stop: function() {}, isPlaying: function() { return true; } };
-var _weDummyAnim = { play: function() {}, pause: function() {}, stop: function() {}, isPlaying: function() { return false; } };
+var _weDummyAnim = { play: function() {}, pause: function() {}, stop: function() {}, isPlaying: function() { return false; }, setFrame: function() {}, getFrame: function() { return 0; }, getFrameCount: function() { return 1; } };
 function _weAttachLayerMethods(obj) {
     obj.getVideoTexture = function() { return _weDummyVideoTex; };
     obj.getAnimation = function() { return _weDummyAnim; };
     obj.getAnimationLayer = function() { return _weDummyAnim; };
+    obj.getTextureAnimation = function() { return _weDummyAnim; };
+    obj.getParent = function() { return this._parent || null; };
+    obj.getTransformMatrix = function() { return [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]; };
     obj.play = function() {};
     obj.pause = function() {};
     obj.stop = function() {};
+    obj.isPlaying = function() { return false; };
     return obj;
 }
 var thisScene = {
     getLayer: function(name) { return _weLayersByName[name] || null; },
+    enumerateLayers: function() {
+        var arr = [];
+        for (var k in _weLayersByName) {
+            if (Object.prototype.hasOwnProperty.call(_weLayersByName, k)) arr.push(_weLayersByName[k]);
+        }
+        return arr;
+    },
     getLayerCount: function() { return Object.keys(_weLayersByName).length; },
     getInitialLayerCount: function() { return Object.keys(_weLayersByName).length; },
-    createLayer: function(cfg) { return cfg || {}; }
+    createLayer: function(cfg) { return _weAttachLayerMethods(cfg || {}); },
+    on: function() {}
+};
+var scene = thisScene;
+
+var _weStore = {};
+var localStorage = {
+    LOCATION_GLOBAL: 'global',
+    LOCATION_SCREEN: 'screen',
+    get: function(k) { return Object.prototype.hasOwnProperty.call(_weStore, k) ? _weStore[k] : undefined; },
+    set: function(k, v) { _weStore[k] = v; },
+    'delete': function(k) { delete _weStore[k]; },
+    clear: function() { _weStore = {}; },
+    getItem: function(k) { return Object.prototype.hasOwnProperty.call(_weStore, k) ? _weStore[k] : null; },
+    setItem: function(k, v) { _weStore[k] = v; },
+    removeItem: function(k) { delete _weStore[k]; }
 };
 
 var console = {
@@ -163,6 +196,11 @@ std::string wrapSceneScript(const std::string& rawCode) {
         code.erase(0, 3);
     }
     code.erase(std::remove(code.begin(), code.end(), '\r'), code.end());
+    // Replace UTF-8 non-breaking spaces (U+00A0: 0xC2 0xA0) with ASCII spaces so regexes & QJSEngine parse them cleanly
+    for (size_t pos = 0; (pos = code.find("\xC2\xA0", pos)) != std::string::npos; ) {
+        code.replace(pos, 2, " ");
+        pos += 1;
+    }
 
     // Strip ES module import statements and export prefixes
     code = std::regex_replace(code, std::regex(R"(^\s*import\s+[^\n;]+;?[ \t]*$)", std::regex::multiline), "");
@@ -302,6 +340,15 @@ void SceneScriptEngine::init(const SceneData& scene) {
         n.lastJsAlpha = n.localAlpha;
         layersMap.setProperty(QString::fromStdString(n.name), lobj);
     }
+    // Wire parent references on JS layer proxies so layer.getParent() works
+    for (int id : nodeOrder_) {
+        auto& n = nodes_[id];
+        if (!n.jsLayerObj.isObject() || n.parent < 0) continue;
+        auto pit = nodes_.find(n.parent);
+        if (pit != nodes_.end() && pit->second.jsLayerObj.isObject()) {
+            n.jsLayerObj.setProperty("_parent", pit->second.jsLayerObj);
+        }
+    }
 
     int okCount = 0;
     int errCount = 0;
@@ -311,10 +358,8 @@ void SceneScriptEngine::init(const SceneData& scene) {
         QJSValue factory = js_->evaluate(QString::fromStdString(wrapped));
         if (factory.isError() || !factory.isCallable()) {
             ++errCount;
-            if (errCount <= 5) {
-                std::cerr << "[Script] Compile error on obj " << sb.objectId << "." << sb.propName
-                          << ": " << factory.toString().toStdString() << "\n";
-            }
+            std::cerr << "[Script] Compile error on obj " << sb.objectId << "." << sb.propName
+                      << ": " << factory.toString().toStdString() << "\n";
             continue;
         }
 
@@ -325,10 +370,8 @@ void SceneScriptEngine::init(const SceneData& scene) {
         QJSValue mod = factory.call({propOv, thisLayer});
         if (mod.isError() || !mod.isObject()) {
             ++errCount;
-            if (errCount <= 5) {
-                std::cerr << "[Script] Init module error on obj " << sb.objectId << "." << sb.propName
-                          << ": " << mod.toString().toStdString() << "\n";
-            }
+            std::cerr << "[Script] Init module error on obj " << sb.objectId << "." << sb.propName
+                      << ": " << mod.toString().toStdString() << "\n";
             continue;
         }
 
@@ -344,7 +387,7 @@ void SceneScriptEngine::init(const SceneData& scene) {
 
         if (csItem.applyUserPropsFn.isCallable()) {
             QJSValue ures = csItem.applyUserPropsFn.call({jsEngineObj_.property("userProperties")});
-            if (ures.isError() && errCount < 5) {
+            if (ures.isError()) {
                 std::cerr << "[Script] applyUserProperties error on obj " << sb.objectId << "." << sb.propName
                           << ": " << ures.toString().toStdString() << "\n";
             }
@@ -355,10 +398,8 @@ void SceneScriptEngine::init(const SceneData& scene) {
             QJSValue initRes = csItem.initFn.call({curVal});
             if (initRes.isError()) {
                 ++errCount;
-                if (errCount <= 5) {
-                    std::cerr << "[Script] Init error on obj " << sb.objectId << "." << sb.propName
-                              << ": " << initRes.toString().toStdString() << "\n";
-                }
+                std::cerr << "[Script] Init error on obj " << sb.objectId << "." << sb.propName
+                          << ": " << initRes.toString().toStdString() << "\n";
                 csItem.failed = true;
             } else if (!initRes.isUndefined() && !initRes.isNull()) {
                 writeJSToProp(nodes_[sb.objectId], sb.propName, initRes);

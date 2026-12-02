@@ -178,12 +178,20 @@ std::string transpileWeGlsl(
     static const std::regex endifRe(R"(^\s*#\s*endif\b)");
     static const std::regex mainOpenRe(R"(\bvoid\s+main\s*\(\s*\)\s*\{)");
     static const std::regex vtcWordRe(R"(\bv_TexCoord\b)");
+    static const std::regex vec2DeclRe(R"(\bvec2\s+([A-Za-z_][A-Za-z0-9_]*)\b)");
+    static const std::regex vec3DeclRe(R"(\bvec3\s+([A-Za-z_][A-Za-z0-9_]*)\b)");
     static const std::regex vec4DeclRe(R"(\bvec4\s+([A-Za-z_][A-Za-z0-9_]*)\b)");
-    static const std::regex vec2AssignRe(R"(^(\s*vec2\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*)([A-Za-z_][A-Za-z0-9_]*)(\s*[*+\-/].*)$)");
+    static const std::regex floatDeclRe(R"(\bfloat\s+([A-Za-z_][A-Za-z0-9_]*)\b)");
+    static const std::regex vec2AssignOpRe(R"(^(\s*vec2\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*)([A-Za-z_][A-Za-z0-9_]*)(\s*[*+\-/].*)$)");
+    static const std::regex varAssignVarRe(R"(^(\s*)([A-Za-z_][A-Za-z0-9_]*)(\s*=\s*)([A-Za-z_][A-Za-z0-9_]*)(\s*;.*)$)");
+    static const std::regex vec3FromVec4CallRe(R"(^(\s*vec3\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*(?:texSample2D|vec4)\s*\(.*\))(\s*;.*)$)");
+    static const std::regex uintModRe(R"(^(\s*)uint(\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*)(.+?)\s*%\s*([A-Za-z0-9_]+)(\s*;.*)$)");
+    static const std::regex floatPtrMulRe(R"(^(\s*float\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*)g_PointerPosition(\s*[*+\-/].*)$)");
+    static const std::regex cast2SubRe(R"(\b([A-Za-z_][A-Za-z0-9_]*)\s*-\s*CAST2\s*\()");
 
     int ifDepth = 0;
     bool injectedLocalTc = false;
-    std::set<std::string> vec4Vars;
+    std::set<std::string> vec2Vars, vec3Vars, vec4Vars, floatVars;
     while (std::getline(iss, line)) {
         if (std::regex_search(line, ifStartRe)) {
             ++ifDepth;
@@ -195,13 +203,43 @@ std::string transpileWeGlsl(
             --ifDepth;
         }
 
-        if (std::smatch vm; std::regex_search(line, vm, vec4DeclRe)) {
-            vec4Vars.insert(vm[1].str());
-        }
-        if (std::smatch am; std::regex_match(line, am, vec2AssignRe)) {
-            if (vec4Vars.count(am[2].str())) {
+        if (std::smatch vm; std::regex_search(line, vm, vec2DeclRe)) vec2Vars.insert(vm[1].str());
+        if (std::smatch vm; std::regex_search(line, vm, vec3DeclRe)) vec3Vars.insert(vm[1].str());
+        if (std::smatch vm; std::regex_search(line, vm, vec4DeclRe)) vec4Vars.insert(vm[1].str());
+        if (std::smatch vm; std::regex_search(line, vm, floatDeclRe)) floatVars.insert(vm[1].str());
+
+        if (std::smatch am; std::regex_match(line, am, vec2AssignOpRe)) {
+            if (vec4Vars.count(am[2].str()) || vec3Vars.count(am[2].str())) {
                 line = am[1].str() + am[2].str() + ".xy" + am[3].str();
             }
+        } else if (std::smatch am; std::regex_match(line, am, varAssignVarRe)) {
+            if (vec2Vars.count(am[2].str()) && (vec4Vars.count(am[4].str()) || vec3Vars.count(am[4].str()))) {
+                line = am[1].str() + am[2].str() + am[3].str() + am[4].str() + ".xy" + am[5].str();
+            } else if (vec3Vars.count(am[2].str()) && vec4Vars.count(am[4].str())) {
+                line = am[1].str() + am[2].str() + am[3].str() + am[4].str() + ".xyz" + am[5].str();
+            }
+        } else if (std::smatch am; std::regex_match(line, am, vec3FromVec4CallRe)) {
+            line = am[1].str() + ".rgb" + am[2].str();
+        } else if (std::smatch am; std::regex_match(line, am, uintModRe)) {
+            line = am[1].str() + "int" + am[2].str() + "int(mod(float(" + am[3].str() + "), float(" + am[4].str() + ")))" + am[5].str();
+        } else if (std::smatch am; std::regex_match(line, am, floatPtrMulRe)) {
+            line = am[1].str() + "g_PointerPosition.x" + am[2].str();
+        }
+        if (std::smatch cm; std::regex_search(line, cm, cast2SubRe)) {
+            if (vec3Vars.count(cm[1].str()) || vec4Vars.count(cm[1].str())) {
+                line = std::regex_replace(line, cast2SubRe, "$1.xy - CAST2(");
+            }
+        }
+        if (floatVars.count("i") && (line.find("left[i]") != std::string::npos || line.find("right[i]") != std::string::npos)) {
+            line = std::regex_replace(line, std::regex(R"(\b(left|right)\[i\])"), "$1[int(i)]");
+        }
+        // Strip stray trailing semicolons on #if / #elif lines (tolerated by HLSL preprocessor, rejected by GLSL)
+        if (line.find("#if") != std::string::npos || line.find("#elif") != std::string::npos) {
+            line = std::regex_replace(line, std::regex(R"(^(\s*#\s*(?:if|elif)\b[^;\n]*);\s*$)"), "$1");
+        }
+        // HLSL allows `float *= boolExpr;` (e.g. `bar *= a > 0.0 && b < 1.0;`), GLSL requires explicit float(...)
+        if (line.find("*=") != std::string::npos && (line.find("&&") != std::string::npos || line.find("||") != std::string::npos)) {
+            line = std::regex_replace(line, std::regex(R"((\b[A-Za-z_]\w*\s*\*=)\s*([^;\n]*(?:&&|\|\|)[^;\n]*);)"), "$1 float($2);");
         }
 
         if (isVertex) {
