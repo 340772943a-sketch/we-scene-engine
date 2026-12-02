@@ -32,6 +32,11 @@ struct LiveNodeState {
     Vec3 worldOrigin{0, 0, 0};
     Vec3 worldScale{1, 1, 1};
     Vec3 worldAngles{0, 0, 0};
+
+    // Live JS layer proxy for cross-layer mutations (e.g. thisScene.getLayer("night").visible = true)
+    QJSValue jsLayerObj;
+    bool lastJsVisible = true;
+    float lastJsAlpha = 1.0f;
 };
 
 class SceneScriptEngine {
@@ -48,6 +53,7 @@ private:
         std::string propName; // "visible", "alpha", "origin", "scale", "angles", "color", "text"
         QJSValue initFn;
         QJSValue updateFn;
+        QJSValue applyUserPropsFn;
         QJSValue cursorDownFn;
         QJSValue cursorUpFn;
         QJSValue cursorMoveFn;

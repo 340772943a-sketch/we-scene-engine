@@ -1,5 +1,6 @@
 #include "script_engine.hpp"
 
+#include <QDateTime>
 #include <QString>
 
 #include <algorithm>
@@ -131,6 +132,17 @@ var input = {
 };
 
 var _weLayersByName = {};
+var _weDummyVideoTex = { play: function() {}, pause: function() {}, stop: function() {}, isPlaying: function() { return true; } };
+var _weDummyAnim = { play: function() {}, pause: function() {}, stop: function() {}, isPlaying: function() { return false; } };
+function _weAttachLayerMethods(obj) {
+    obj.getVideoTexture = function() { return _weDummyVideoTex; };
+    obj.getAnimation = function() { return _weDummyAnim; };
+    obj.getAnimationLayer = function() { return _weDummyAnim; };
+    obj.play = function() {};
+    obj.pause = function() {};
+    obj.stop = function() {};
+    return obj;
+}
 var thisScene = {
     getLayer: function(name) { return _weLayersByName[name] || null; },
     getLayerCount: function() { return Object.keys(_weLayersByName).length; },
@@ -182,6 +194,7 @@ std::string wrapSceneScript(const std::string& rawCode) {
         << "  return {\n"
         << "    init: (typeof init === 'function') ? init : null,\n"
         << "    update: (typeof update === 'function') ? update : null,\n"
+        << "    applyUserProperties: (typeof applyUserProperties === 'function') ? applyUserProperties : null,\n"
         << "    cursorDown: (typeof cursorDown === 'function') ? cursorDown : null,\n"
         << "    cursorUp: (typeof cursorUp === 'function') ? cursorUp : null,\n"
         << "    cursorMove: (typeof cursorMove === 'function') ? cursorMove : null\n"
@@ -271,8 +284,9 @@ void SceneScriptEngine::init(const SceneData& scene) {
     jsEngineObj_.setProperty("userProperties", jsonToJS(*js_, scene.resolvedUserProps));
 
     QJSValue layersMap = glob.property("_weLayersByName");
+    QJSValue attachFn = glob.property("_weAttachLayerMethods");
     for (int id : nodeOrder_) {
-        const auto& n = nodes_[id];
+        auto& n = nodes_[id];
         if (n.name.empty()) continue;
         QJSValue lobj = js_->newObject();
         lobj.setProperty("name", QString::fromStdString(n.name));
@@ -282,6 +296,10 @@ void SceneScriptEngine::init(const SceneData& scene) {
         lobj.setProperty("scale", jsVec3Ctor_.callAsConstructor({n.localScale.x, n.localScale.y, n.localScale.z}));
         lobj.setProperty("angles", jsVec3Ctor_.callAsConstructor({n.localAngles.x * kRad2Deg, n.localAngles.y * kRad2Deg, n.localAngles.z * kRad2Deg}));
         lobj.setProperty("text", QString::fromStdString(n.localText));
+        if (attachFn.isCallable()) attachFn.call({lobj});
+        n.jsLayerObj = lobj;
+        n.lastJsVisible = n.localVisible;
+        n.lastJsAlpha = n.localAlpha;
         layersMap.setProperty(QString::fromStdString(n.name), lobj);
     }
 
@@ -319,9 +337,18 @@ void SceneScriptEngine::init(const SceneData& scene) {
         csItem.propName = sb.propName;
         csItem.initFn = mod.property("init");
         csItem.updateFn = mod.property("update");
+        csItem.applyUserPropsFn = mod.property("applyUserProperties");
         csItem.cursorDownFn = mod.property("cursorDown");
         csItem.cursorUpFn = mod.property("cursorUp");
         csItem.cursorMoveFn = mod.property("cursorMove");
+
+        if (csItem.applyUserPropsFn.isCallable()) {
+            QJSValue ures = csItem.applyUserPropsFn.call({jsEngineObj_.property("userProperties")});
+            if (ures.isError() && errCount < 5) {
+                std::cerr << "[Script] applyUserProperties error on obj " << sb.objectId << "." << sb.propName
+                          << ": " << ures.toString().toStdString() << "\n";
+            }
+        }
 
         if (csItem.initFn.isCallable()) {
             QJSValue curVal = readPropAsJS(nodes_[sb.objectId], sb.propName);
@@ -395,6 +422,11 @@ void SceneScriptEngine::update(double dt, double elapsedTime, const AudioSpectru
 
     jsEngineObj_.setProperty("frametime", dt);
     jsEngineObj_.setProperty("runtime", elapsedTime);
+    {
+        QTime nowT = QTime::currentTime();
+        double tod = (nowT.hour() * 3600.0 + nowT.minute() * 60.0 + nowT.second()) / 86400.0;
+        jsEngineObj_.setProperty("timeOfDay", tod);
+    }
     QJSValue csp = jsInputObj_.property("cursorScreenPosition");
     csp.setProperty("x", (double)pointerX);
     csp.setProperty("y", (double)pointerY);
@@ -442,6 +474,31 @@ void SceneScriptEngine::update(double dt, double elapsedTime, const AudioSpectru
         }
         if (!res.isUndefined() && !res.isNull()) {
             writeJSToProp(it->second, cs.propName, res);
+            if (it->second.jsLayerObj.isObject()) {
+                if (cs.propName == "visible") {
+                    it->second.jsLayerObj.setProperty("visible", it->second.localVisible);
+                    it->second.lastJsVisible = it->second.localVisible;
+                } else if (cs.propName == "alpha") {
+                    it->second.jsLayerObj.setProperty("alpha", (double)it->second.localAlpha);
+                    it->second.lastJsAlpha = it->second.localAlpha;
+                }
+            }
+        }
+    }
+
+    // Sync cross-layer mutations made on thisScene.getLayer(name).visible / .alpha back to C++
+    for (int id : nodeOrder_) {
+        auto& n = nodes_[id];
+        if (!n.jsLayerObj.isObject()) continue;
+        bool jv = n.jsLayerObj.property("visible").toBool();
+        if (jv != n.lastJsVisible) {
+            n.localVisible = jv;
+            n.lastJsVisible = jv;
+        }
+        double ja = n.jsLayerObj.property("alpha").toNumber();
+        if (std::isfinite(ja) && std::abs((float)ja - n.lastJsAlpha) > 1e-5f) {
+            n.localAlpha = (float)ja;
+            n.lastJsAlpha = (float)ja;
         }
     }
 
