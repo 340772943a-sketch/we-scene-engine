@@ -108,6 +108,7 @@ function _weMakeAudioBuf(n) {
 var _weAudio16 = _weMakeAudioBuf(16);
 var _weAudio32 = _weMakeAudioBuf(32);
 var _weAudio64 = _weMakeAudioBuf(64);
+var _weAudioMask = 0;
 
 var engine = {
     frametime: 0.016,
@@ -119,8 +120,9 @@ var engine = {
     AUDIO_RESOLUTION_32: 32,
     AUDIO_RESOLUTION_64: 64,
     registerAudioBuffers: function(res) {
-        if (res === 64) return _weAudio64;
-        if (res === 32) return _weAudio32;
+        if (res === 64) { _weAudioMask |= 4; return _weAudio64; }
+        if (res === 32) { _weAudioMask |= 2; return _weAudio32; }
+        _weAudioMask |= 1;
         return _weAudio16;
     },
     isRunningInEditor: function() { return false; },
@@ -141,14 +143,36 @@ var input = {
 
 var _weLayersByName = {};
 var _weAllLayers = [];
+var _weWatchQueue = [];
+function _weMarkWatch(o) {
+    if (o && typeof o === 'object' && o._id !== undefined && !o._weWatched) {
+        o._weWatched = true;
+        _weWatchQueue.push(o._id);
+    }
+    return o;
+}
 var _weDummyVideoTex = { play: function() {}, pause: function() {}, stop: function() {}, isPlaying: function() { return true; } };
 var _weDummyAnim = { frameCount: 1, rate: 1, play: function() {}, pause: function() {}, stop: function() {}, isPlaying: function() { return false; }, setFrame: function() {}, getFrame: function() { return 0; }, getFrameCount: function() { return 1; } };
 function _weAttachLayerMethods(obj) {
+    obj._texFrame = -1;
     obj.getVideoTexture = function() { return _weDummyVideoTex; };
     obj.getAnimation = function() { return _weDummyAnim; };
     obj.getAnimationLayer = function() { return _weDummyAnim; };
-    obj.getTextureAnimation = function() { return _weDummyAnim; };
-    obj.getParent = function() { return this._parent || null; };
+    obj.getTextureAnimation = function() {
+        var self = this;
+        return {
+            frameCount: 1,
+            rate: 1,
+            play: function() {},
+            pause: function() {},
+            stop: function() {},
+            isPlaying: function() { return false; },
+            setFrame: function(f) { self._texFrame = Math.floor(Number(f) || 0); _weMarkWatch(self); },
+            getFrame: function() { return self._texFrame >= 0 ? self._texFrame : 0; },
+            getFrameCount: function() { return 1; }
+        };
+    };
+    obj.getParent = function() { return _weMarkWatch(this._parent || null); };
     obj.getTransformMatrix = function() {
         var ox = this.origin ? this.origin.x : 0;
         var oy = this.origin ? this.origin.y : 0;
@@ -172,8 +196,11 @@ function _weAttachLayerMethods(obj) {
     return obj;
 }
 var thisScene = {
-    getLayer: function(name) { return _weLayersByName[name] || null; },
-    enumerateLayers: function() { return _weAllLayers.slice(); },
+    getLayer: function(name) { return _weMarkWatch(_weLayersByName[name] || null); },
+    enumerateLayers: function() {
+        for (var i = 0; i < _weAllLayers.length; ++i) _weMarkWatch(_weAllLayers[i]);
+        return _weAllLayers.slice();
+    },
     getLayerCount: function() { return _weAllLayers.length; },
     getInitialLayerCount: function() { return _weAllLayers.length; },
     createLayer: function(cfg) { return _weAttachLayerMethods(cfg || {}); },
@@ -270,10 +297,7 @@ QJSValue jsonToJS(QJSEngine& js, const nlohmann::json& j) {
 }
 
 template <size_t N>
-void uploadAudioArray(QJSValue& bufObj, const std::array<float, N>& left, const std::array<float, N>& right) {
-    QJSValue jl = bufObj.property("left");
-    QJSValue jr = bufObj.property("right");
-    QJSValue ja = bufObj.property("average");
+void uploadAudioChannels(QJSValue& jl, QJSValue& jr, QJSValue& ja, const std::array<float, N>& left, const std::array<float, N>& right) {
     for (size_t i = 0; i < N; ++i) {
         jl.setProperty((uint)i, (double)left[i]);
         jr.setProperty((uint)i, (double)right[i]);
@@ -283,13 +307,38 @@ void uploadAudioArray(QJSValue& bufObj, const std::array<float, N>& left, const 
 
 } // namespace
 
+void SceneScriptEngine::markWatched(size_t idx) {
+    if (idx >= nodePool_.size()) return;
+    if (!nodePool_[idx].watched) {
+        nodePool_[idx].watched = true;
+        watchedIndices_.push_back(idx);
+    }
+}
+
+void SceneScriptEngine::drainWatchQueue() {
+    if (!jsWatchQueue_.isArray()) return;
+    int qlen = jsWatchQueue_.property("length").toInt();
+    for (int i = lastWatchQueueLen_; i < qlen; ++i) {
+        int id = jsWatchQueue_.property((uint)i).toInt();
+        auto it = idToIdx_.find(id);
+        if (it != idToIdx_.end()) {
+            markWatched(it->second);
+        }
+    }
+    lastWatchQueueLen_ = qlen;
+}
+
 void SceneScriptEngine::init(const SceneData& scene) {
-    nodes_.clear();
-    nodeOrder_.clear();
+    nodePool_.clear();
+    idToIdx_.clear();
+    watchedIndices_.clear();
     compiledScripts_.clear();
+    lastWatchQueueLen_ = 0;
+    prevAudioSilent_ = false;
     orthoW_ = std::max(1, scene.general.orthoWidth);
     orthoH_ = std::max(1, scene.general.orthoHeight);
 
+    nodePool_.reserve(scene.nodes.size());
     for (const auto& n : scene.nodes) {
         LiveNodeState st;
         st.id = n.id;
@@ -303,8 +352,14 @@ void SceneScriptEngine::init(const SceneData& scene) {
         st.localColor = n.color;
         st.size = n.size;
         st.localText = n.text;
-        nodes_[st.id] = st;
-        nodeOrder_.push_back(st.id);
+        idToIdx_[st.id] = nodePool_.size();
+        nodePool_.push_back(std::move(st));
+    }
+    for (auto& st : nodePool_) {
+        if (st.parent >= 0) {
+            auto pit = idToIdx_.find(st.parent);
+            if (pit != idToIdx_.end()) st.parentIdx = (int)pit->second;
+        }
     }
     resolveAllWorldTransforms();
 
@@ -319,27 +374,41 @@ void SceneScriptEngine::init(const SceneData& scene) {
         return;
     }
 
-    QJSValue glob = js_->globalObject();
-    jsEngineObj_ = glob.property("engine");
-    jsInputObj_ = glob.property("input");
-    jsAudio16_ = glob.property("_weAudio16");
-    jsAudio32_ = glob.property("_weAudio32");
-    jsAudio64_ = glob.property("_weAudio64");
-    jsVec2Ctor_ = glob.property("Vec2");
-    jsVec3Ctor_ = glob.property("Vec3");
+    jsGlobalObj_ = js_->globalObject();
+    jsEngineObj_ = jsGlobalObj_.property("engine");
+    jsInputObj_ = jsGlobalObj_.property("input");
+    jsCursorScreenPos_ = jsInputObj_.property("cursorScreenPosition");
+    jsCursorWorldPos_ = jsInputObj_.property("cursorWorldPosition");
+    jsWatchQueue_ = jsGlobalObj_.property("_weWatchQueue");
+    {
+        QJSValue a16 = jsGlobalObj_.property("_weAudio16");
+        jsAudio16L_ = a16.property("left");
+        jsAudio16R_ = a16.property("right");
+        jsAudio16A_ = a16.property("average");
+        QJSValue a32 = jsGlobalObj_.property("_weAudio32");
+        jsAudio32L_ = a32.property("left");
+        jsAudio32R_ = a32.property("right");
+        jsAudio32A_ = a32.property("average");
+        QJSValue a64 = jsGlobalObj_.property("_weAudio64");
+        jsAudio64L_ = a64.property("left");
+        jsAudio64R_ = a64.property("right");
+        jsAudio64A_ = a64.property("average");
+    }
+    jsVec2Ctor_ = jsGlobalObj_.property("Vec2");
+    jsVec3Ctor_ = jsGlobalObj_.property("Vec3");
 
     QJSValue cs = jsVec2Ctor_.callAsConstructor({QJSValue(orthoW_), QJSValue(orthoH_)});
     jsEngineObj_.setProperty("canvasSize", cs);
     jsEngineObj_.setProperty("screenResolution", cs);
     jsEngineObj_.setProperty("userProperties", jsonToJS(*js_, scene.resolvedUserProps));
 
-    QJSValue layersMap = glob.property("_weLayersByName");
-    QJSValue allLayers = glob.property("_weAllLayers");
-    QJSValue attachFn = glob.property("_weAttachLayerMethods");
+    QJSValue layersMap = jsGlobalObj_.property("_weLayersByName");
+    QJSValue allLayers = jsGlobalObj_.property("_weAllLayers");
+    QJSValue attachFn = jsGlobalObj_.property("_weAttachLayerMethods");
     uint layerIdx = 0;
-    for (int id : nodeOrder_) {
-        auto& n = nodes_[id];
+    for (auto& n : nodePool_) {
         QJSValue lobj = js_->newObject();
+        lobj.setProperty("_id", n.id);
         lobj.setProperty("name", QString::fromStdString(n.name));
         lobj.setProperty("visible", n.localVisible);
         lobj.setProperty("alpha", (double)n.localAlpha);
@@ -358,19 +427,22 @@ void SceneScriptEngine::init(const SceneData& scene) {
         }
     }
     // Wire parent references on JS layer proxies so layer.getParent() works
-    for (int id : nodeOrder_) {
-        auto& n = nodes_[id];
-        if (!n.jsLayerObj.isObject() || n.parent < 0) continue;
-        auto pit = nodes_.find(n.parent);
-        if (pit != nodes_.end() && pit->second.jsLayerObj.isObject()) {
-            n.jsLayerObj.setProperty("_parent", pit->second.jsLayerObj);
+    for (auto& n : nodePool_) {
+        if (!n.jsLayerObj.isObject() || n.parentIdx < 0) continue;
+        auto& p = nodePool_[(size_t)n.parentIdx];
+        if (p.jsLayerObj.isObject()) {
+            n.jsLayerObj.setProperty("_parent", p.jsLayerObj);
         }
     }
 
     int okCount = 0;
     int errCount = 0;
     for (const auto& sb : scene.scripts) {
-        if (!nodes_.count(sb.objectId)) continue;
+        auto nit = idToIdx_.find(sb.objectId);
+        if (nit == idToIdx_.end()) continue;
+        size_t nIdx = nit->second;
+        markWatched(nIdx);
+
         std::string wrapped = wrapSceneScript(sb.code);
         QJSValue factory = js_->evaluate(QString::fromStdString(wrapped));
         if (factory.isError() || !factory.isCallable()) {
@@ -381,7 +453,7 @@ void SceneScriptEngine::init(const SceneData& scene) {
         }
 
         QJSValue propOv = jsonToJS(*js_, sb.scriptProperties);
-        QJSValue thisLayer = nodes_[sb.objectId].jsLayerObj;
+        QJSValue thisLayer = nodePool_[nIdx].jsLayerObj;
         if (!thisLayer.isObject()) thisLayer = js_->newObject();
 
         QJSValue mod = factory.call({propOv, thisLayer});
@@ -394,6 +466,7 @@ void SceneScriptEngine::init(const SceneData& scene) {
 
         CompiledScript csItem;
         csItem.objectId = sb.objectId;
+        csItem.nodeIdx = nIdx;
         csItem.propName = sb.propName;
         csItem.initFn = mod.property("init");
         csItem.updateFn = mod.property("update");
@@ -411,7 +484,7 @@ void SceneScriptEngine::init(const SceneData& scene) {
         }
 
         if (csItem.initFn.isCallable()) {
-            QJSValue curVal = readPropAsJS(nodes_[sb.objectId], sb.propName);
+            QJSValue curVal = readPropAsJS(nodePool_[nIdx], sb.propName);
             QJSValue initRes = csItem.initFn.call({curVal});
             if (initRes.isError()) {
                 ++errCount;
@@ -419,13 +492,17 @@ void SceneScriptEngine::init(const SceneData& scene) {
                           << ": " << initRes.toString().toStdString() << "\n";
                 csItem.failed = true;
             } else if (!initRes.isUndefined() && !initRes.isNull()) {
-                writeJSToProp(nodes_[sb.objectId], sb.propName, initRes);
+                writeJSToProp(nodePool_[nIdx], sb.propName, initRes);
             }
+        }
+        if (sb.propName == "text" && !csItem.failed) {
+            nodePool_[nIdx].hasWorkingTextScript = true;
         }
         compiledScripts_.push_back(std::move(csItem));
         ++okCount;
     }
 
+    drainWatchQueue();
     resolveAllWorldTransforms();
     std::cout << "[Script] Initialized " << okCount << " SceneScript(s)"
               << (errCount > 0 ? (" (" + std::to_string(errCount) + " skipped)") : "") << "\n";
@@ -485,17 +562,20 @@ void SceneScriptEngine::update(double dt, double elapsedTime, const AudioSpectru
         double tod = (nowT.hour() * 3600.0 + nowT.minute() * 60.0 + nowT.second()) / 86400.0;
         jsEngineObj_.setProperty("timeOfDay", tod);
     }
-    QJSValue csp = jsInputObj_.property("cursorScreenPosition");
-    csp.setProperty("x", (double)pointerX);
-    csp.setProperty("y", (double)pointerY);
-    QJSValue cwp = jsInputObj_.property("cursorWorldPosition");
-    cwp.setProperty("x", (double)pointerX * orthoW_);
-    cwp.setProperty("y", (double)pointerY * orthoH_);
-    jsInputObj_.setProperty("cursorLeftDown", pointerDown);
 
     bool pressedEdge = (pointerDown && !prevPointerDown_);
     bool releasedEdge = (!pointerDown && prevPointerDown_);
     bool moved = (std::abs(pointerX - prevPointerX_) > 1e-4f || std::abs(pointerY - prevPointerY_) > 1e-4f);
+    if (moved) {
+        jsCursorScreenPos_.setProperty("x", (double)pointerX);
+        jsCursorScreenPos_.setProperty("y", (double)pointerY);
+        jsCursorWorldPos_.setProperty("x", (double)pointerX * orthoW_);
+        jsCursorWorldPos_.setProperty("y", (double)pointerY * orthoH_);
+    }
+    if (pressedEdge || releasedEdge) {
+        jsInputObj_.setProperty("cursorLeftDown", pointerDown);
+    }
+
     if (pressedEdge || releasedEdge || moved) {
         QJSValue evt = js_->newObject();
         evt.setProperty("worldPosition", jsVec3Ctor_.callAsConstructor({(double)pointerX * orthoW_, (double)pointerY * orthoH_, 0.0}));
@@ -513,42 +593,54 @@ void SceneScriptEngine::update(double dt, double elapsedTime, const AudioSpectru
     prevPointerX_ = pointerX;
     prevPointerY_ = pointerY;
 
-    uploadAudioArray(jsAudio16_, audio.left16, audio.right16);
-    uploadAudioArray(jsAudio32_, audio.left32, audio.right32);
-    uploadAudioArray(jsAudio64_, audio.left64, audio.right64);
+    int audioMask = jsGlobalObj_.property("_weAudioMask").toInt();
+    if (audioMask != 0) {
+        float peak = 0.0f;
+        for (float v : audio.left64) if (v > peak) peak = v;
+        for (float v : audio.right64) if (v > peak) peak = v;
+        bool silent = (peak < 1e-5f);
+        if (!silent || !prevAudioSilent_) {
+            if (audioMask & 1) uploadAudioChannels(jsAudio16L_, jsAudio16R_, jsAudio16A_, audio.left16, audio.right16);
+            if (audioMask & 2) uploadAudioChannels(jsAudio32L_, jsAudio32R_, jsAudio32A_, audio.left32, audio.right32);
+            if (audioMask & 4) uploadAudioChannels(jsAudio64L_, jsAudio64R_, jsAudio64A_, audio.left64, audio.right64);
+        }
+        prevAudioSilent_ = silent;
+    }
 
     for (auto& cs : compiledScripts_) {
         if (cs.failed || !cs.updateFn.isCallable()) continue;
-        auto it = nodes_.find(cs.objectId);
-        if (it == nodes_.end()) continue;
+        auto& node = nodePool_[cs.nodeIdx];
 
-        QJSValue curVal = readPropAsJS(it->second, cs.propName);
+        QJSValue curVal = readPropAsJS(node, cs.propName);
         QJSValue res = cs.updateFn.call({curVal});
         if (res.isError()) {
             cs.failed = true;
-            if (it->second.worldVisible) {
+            if (cs.propName == "text") node.hasWorkingTextScript = false;
+            if (node.worldVisible) {
                 std::cerr << "[Script] Runtime error on obj " << cs.objectId << "." << cs.propName
                           << ": " << res.toString().toStdString() << "\n";
             }
             continue;
         }
         if (!res.isUndefined() && !res.isNull()) {
-            writeJSToProp(it->second, cs.propName, res);
-            if (it->second.jsLayerObj.isObject()) {
+            writeJSToProp(node, cs.propName, res);
+            if (node.jsLayerObj.isObject()) {
                 if (cs.propName == "visible") {
-                    it->second.jsLayerObj.setProperty("visible", it->second.localVisible);
-                    it->second.lastJsVisible = it->second.localVisible;
+                    node.jsLayerObj.setProperty("visible", node.localVisible);
+                    node.lastJsVisible = node.localVisible;
                 } else if (cs.propName == "alpha") {
-                    it->second.jsLayerObj.setProperty("alpha", (double)it->second.localAlpha);
-                    it->second.lastJsAlpha = it->second.localAlpha;
+                    node.jsLayerObj.setProperty("alpha", (double)node.localAlpha);
+                    node.lastJsAlpha = node.localAlpha;
                 }
             }
         }
     }
 
-    // Sync cross-layer mutations made on thisScene.getLayer(name).visible / .alpha back to C++
-    for (int id : nodeOrder_) {
-        auto& n = nodes_[id];
+    drainWatchQueue();
+
+    // Sync cross-layer mutations made on watched proxies back to C++
+    for (size_t idx : watchedIndices_) {
+        auto& n = nodePool_[idx];
         if (!n.jsLayerObj.isObject()) continue;
         bool jv = n.jsLayerObj.property("visible").toBool();
         if (jv != n.lastJsVisible) {
@@ -560,27 +652,34 @@ void SceneScriptEngine::update(double dt, double elapsedTime, const AudioSpectru
             n.localAlpha = (float)ja;
             n.lastJsAlpha = (float)ja;
         }
+        QJSValue jtf = n.jsLayerObj.property("_texFrame");
+        if (jtf.isNumber()) {
+            double tf = jtf.toNumber();
+            if (std::isfinite(tf) && tf >= 0.0) {
+                n.textureFrame = (int)tf;
+            }
+        }
     }
 
     resolveAllWorldTransforms();
 }
 
 void SceneScriptEngine::resolveAllWorldTransforms() {
-    std::unordered_map<int, int> state; // 0=unvisited, 1=visiting, 2=done
-    auto resolveOne = [&](auto&& self, int id) -> void {
-        auto it = nodes_.find(id);
-        if (it == nodes_.end()) return;
-        if (state[id] == 2 || state[id] == 1) return;
-        state[id] = 1;
-        auto& n = it->second;
+    for (auto& n : nodePool_) {
+        n.visitState = 0;
+    }
+    auto resolveOne = [&](auto&& self, size_t idx) -> void {
+        auto& n = nodePool_[idx];
+        if (n.visitState != 0) return;
+        n.visitState = 1;
         n.worldVisible = n.localVisible;
         n.worldOrigin = n.localOrigin;
         n.worldScale = n.localScale;
         n.worldAngles = n.localAngles;
 
-        if (n.parent >= 0 && nodes_.count(n.parent)) {
-            self(self, n.parent);
-            const auto& p = nodes_[n.parent];
+        if (n.parentIdx >= 0) {
+            self(self, (size_t)n.parentIdx);
+            const auto& p = nodePool_[(size_t)n.parentIdx];
             n.worldVisible = n.localVisible && p.worldVisible;
             Vec3 scaled{
                 n.localOrigin.x * p.worldScale.x,
@@ -598,16 +697,18 @@ void SceneScriptEngine::resolveAllWorldTransforms() {
             n.worldAngles.y = n.localAngles.y + p.worldAngles.y;
             n.worldAngles.z = n.localAngles.z + p.worldAngles.z;
         }
-        state[id] = 2;
+        n.visitState = 2;
     };
-    for (int id : nodeOrder_) {
-        resolveOne(resolveOne, id);
+    for (size_t i = 0; i < nodePool_.size(); ++i) {
+        if (nodePool_[i].visitState == 0) {
+            resolveOne(resolveOne, i);
+        }
     }
 }
 
 const LiveNodeState* SceneScriptEngine::findNode(int id) const {
-    auto it = nodes_.find(id);
-    return (it != nodes_.end()) ? &it->second : nullptr;
+    auto it = idToIdx_.find(id);
+    return (it != idToIdx_.end()) ? &nodePool_[it->second] : nullptr;
 }
 
 } // namespace we

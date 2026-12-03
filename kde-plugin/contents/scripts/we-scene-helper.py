@@ -10,6 +10,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 import urllib.request
 
 CONFIG_DIR = os.path.expanduser("~/.config/we-scene-engine")
@@ -293,6 +294,19 @@ def stop_screen(screen: str):
         try:
             pid = int(open(pp).read().strip())
             os.kill(pid, signal.SIGTERM)
+            for _ in range(30):
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    pid = 0
+                    break
+                time.sleep(0.05)
+            if pid > 0:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                    time.sleep(0.05)
+                except ProcessLookupError:
+                    pass
         except Exception:
             pass
         try:
@@ -338,12 +352,13 @@ def cmd_start(wallpaper_path: str, fps: str, audio: str, props_b64: str, screen:
             return
         engine_bin = info
 
-    w = max(320, min(1920, int(float(width or "1920"))))
-    h = max(240, min(1080, int(float(height or "1080"))))
+    w = max(320, min(3840, int(float(width or "1920"))))
+    h = max(240, min(2160, int(float(height or "1080"))))
     cmd = [
         engine_bin,
         wallpaper_path,
         "--offscreen", shm_dir,
+        "--offscreen-format", "ppm",
         "--width", str(w),
         "--height", str(h),
         "--fps", str(max(1, int(fps or "30"))),

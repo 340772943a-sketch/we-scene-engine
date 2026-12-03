@@ -5,7 +5,12 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 
+option(WE_BUILD_QML_PLUGIN "Build native Qt6 QML SHM wallpaper plugin" ON)
+
 find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets OpenGL OpenGLWidgets Qml)
+if(WE_BUILD_QML_PLUGIN)
+    find_package(Qt6 REQUIRED COMPONENTS Quick)
+endif()
 find_package(LayerShellQt QUIET)
 find_package(nlohmann_json REQUIRED)
 find_package(PkgConfig REQUIRED)
@@ -55,6 +60,22 @@ endif()
 
 include(GNUInstallDirs)
 install(TARGETS we-scene-engine RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+if(WE_BUILD_QML_PLUGIN)
+    add_library(we_scene_qml MODULE
+        src/qml_plugin.cpp
+        src/shm_frame.hpp
+    )
+    target_link_libraries(we_scene_qml PRIVATE
+        Qt6::Quick
+        Qt6::Qml
+        Qt6::Gui
+        Qt6::Core
+    )
+    install(TARGETS we_scene_qml
+            LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/qt6/qml/com/we/sceneengine)
+    install(FILES src/qmldir
+            DESTINATION ${CMAKE_INSTALL_LIBDIR}/qt6/qml/com/we/sceneengine)
+endif()
 install(DIRECTORY kde-plugin/
         DESTINATION ${CMAKE_INSTALL_DATADIR}/plasma/wallpapers/com.we.sceneengine
         PATTERN "__pycache__" EXCLUDE

@@ -39,6 +39,7 @@ jobs:
       - name: Build portable AppImage
         run: |
           DESTDIR="$(pwd)/AppDir" cmake --install build --prefix /usr
+          rm -rf AppDir/usr/lib/qt6/qml AppDir/usr/lib/*/qt6/qml
           mkdir -p AppDir/usr/share/applications AppDir/usr/share/icons/hicolor/256x256/apps
           cat > AppDir/usr/share/applications/we-scene-engine.desktop << 'DESKTOP'
           [Desktop Entry]

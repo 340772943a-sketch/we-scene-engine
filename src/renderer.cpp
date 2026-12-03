@@ -3,11 +3,13 @@
 
 #include <QDateTime>
 #include <QFont>
+#include <QFontDatabase>
 #include <QFontMetrics>
 #include <QImage>
 #include <QPainter>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -177,6 +179,30 @@ Vec3 applyAlignmentOffset(const Vec3& origin, const Vec2& size, const Vec3& scal
     return {origin.x + rot.x, origin.y + rot.y, origin.z + rot.z};
 }
 
+void evalSpritesheetUv(const TextureResource& tex, int scriptFrame, double elapsedTime, float& u0, float& v0, float& uS, float& vS) {
+    u0 = 0.0f;
+    v0 = 0.0f;
+    uS = 1.0f;
+    vS = 1.0f;
+    if (tex.frames.empty()) return;
+    size_t fi = 0;
+    if (scriptFrame >= 0) {
+        fi = (size_t)scriptFrame % tex.frames.size();
+    } else if (tex.totalDuration > 0.0f && tex.frames[0].duration > 0.0f) {
+        double t = std::fmod(elapsedTime, (double)tex.totalDuration);
+        fi = (size_t)(t / tex.frames[0].duration) % tex.frames.size();
+    }
+    u0 = tex.frames[fi].u0;
+    v0 = tex.frames[fi].v0;
+    uS = tex.frames[fi].uScale;
+    vS = tex.frames[fi].vScale;
+}
+
+bool isSkyboxScaleOrName(const ModelObjectDef& def) {
+    float maxS = std::max({std::abs(def.scale.x), std::abs(def.scale.y), std::abs(def.scale.z)});
+    return maxS >= 100.0f || def.name.find("天空盒") != std::string::npos;
+}
+
 } // namespace
 
 bool SceneRenderer::init(QOpenGLFunctions_3_3_Core* gl, const SceneData& scene) {
@@ -188,13 +214,46 @@ bool SceneRenderer::init(QOpenGLFunctions_3_3_Core* gl, const SceneData& scene) 
     std::string err;
     progGenericImage_ = compileRawShader(gl, shaders::kGenericImageVert, shaders::kGenericImageFrag, &err);
     if (!progGenericImage_) { std::cerr << "[Renderer] GenericImage shader error: " << err << "\n"; return false; }
+    genLocMvp_ = gl->glGetUniformLocation(progGenericImage_, "g_ModelViewProjectionMatrix");
+    genLocUvRect_ = gl->glGetUniformLocation(progGenericImage_, "g_UvRect");
+    genLocAlpha_ = gl->glGetUniformLocation(progGenericImage_, "g_Alpha");
+    genLocColor_ = gl->glGetUniformLocation(progGenericImage_, "g_Color");
+    genLocTex0_ = gl->glGetUniformLocation(progGenericImage_, "g_Texture0");
+
     progPuppet_ = compileRawShader(gl, shaders::kPuppetVert, shaders::kGenericImageFrag, &err);
     if (!progPuppet_) { std::cerr << "[Renderer] Puppet shader error: " << err << "\n"; return false; }
+    pupLocMvp_ = gl->glGetUniformLocation(progPuppet_, "g_ModelViewProjectionMatrix");
+    pupLocNumBones_ = gl->glGetUniformLocation(progPuppet_, "g_NumBones");
+    pupLocBones_ = gl->glGetUniformLocation(progPuppet_, "g_Bones");
+    pupLocAlpha_ = gl->glGetUniformLocation(progPuppet_, "g_Alpha");
+    pupLocColor_ = gl->glGetUniformLocation(progPuppet_, "g_Color");
+    pupLocTex0_ = gl->glGetUniformLocation(progPuppet_, "g_Texture0");
+
     progParticle_ = compileRawShader(gl, shaders::kParticleVert, shaders::kParticleFrag, &err);
     if (!progParticle_) { std::cerr << "[Renderer] Particle shader error: " << err << "\n"; return false; }
+    partLocViewProj_ = gl->glGetUniformLocation(progParticle_, "g_ViewProj");
+    partLocOverbright_ = gl->glGetUniformLocation(progParticle_, "g_Overbright");
+    partLocTex0_ = gl->glGetUniformLocation(progParticle_, "g_Texture0");
+
     progBloomExtract_ = compileRawShader(gl, shaders::kFullscreenVert, shaders::kBloomExtractFrag, &err);
+    if (progBloomExtract_) {
+        blmExLocTex0_ = gl->glGetUniformLocation(progBloomExtract_, "g_Texture0");
+        blmExLocThresh_ = gl->glGetUniformLocation(progBloomExtract_, "g_Threshold");
+    }
     progBloomBlur_ = compileRawShader(gl, shaders::kFullscreenVert, shaders::kBloomBlurFrag, &err);
+    if (progBloomBlur_) {
+        blmBlLocTex0_ = gl->glGetUniformLocation(progBloomBlur_, "g_Texture0");
+        blmBlLocDir_ = gl->glGetUniformLocation(progBloomBlur_, "g_Direction");
+    }
     progBloomCombine_ = compileRawShader(gl, shaders::kFullscreenVert, shaders::kBloomCombineFrag, &err);
+    if (progBloomCombine_) {
+        blmCbLocScene_ = gl->glGetUniformLocation(progBloomCombine_, "g_SceneTex");
+        blmCbLocBloom_ = gl->glGetUniformLocation(progBloomCombine_, "g_BloomTex");
+        blmCbLocStrength_ = gl->glGetUniformLocation(progBloomCombine_, "g_Strength");
+        blmCbLocTint_ = gl->glGetUniformLocation(progBloomCombine_, "g_Tint");
+        blmCbLocUvScale_ = gl->glGetUniformLocation(progBloomCombine_, "g_UvScale");
+        blmCbLocUvOffset_ = gl->glGetUniformLocation(progBloomCombine_, "g_UvOffset");
+    }
 
     // Fullscreen / unit quad (standard OpenGL UVs: bottom=0, top=1)
     const float quadVerts[] = {
@@ -279,7 +338,7 @@ bool SceneRenderer::init(QOpenGLFunctions_3_3_Core* gl, const SceneData& scene) 
         if (!hasScripts && !imgDef.visible) continue;
         RuntimeImageObject rImg;
         rImg.def = imgDef;
-        rImg.baseTex = textures_.getOrLoad(gl, imgDef.baseTexture);
+        rImg.baseTex = textures_.getOrLoad(gl, imgDef.baseTexture, false, !imgDef.isSolidLayer);
 
         if (!imgDef.puppetFile.empty()) {
             std::string mdlErr;
@@ -349,6 +408,7 @@ bool SceneRenderer::init(QOpenGLFunctions_3_3_Core* gl, const SceneData& scene) 
                         rPass.boundTextures[unit] = textures_.getOrLoad(gl, texName);
                     }
                 }
+                buildPassUniformCache(gl, rPass);
                 effPasses.push_back(std::move(rPass));
             }
             if (effOk) {
@@ -470,9 +530,34 @@ bool SceneRenderer::init(QOpenGLFunctions_3_3_Core* gl, const SceneData& scene) 
         std::cout << "[Particle] Loaded system: " << pDef.name << "\n";
     }
 
-    // Load text / clock objects
+    // Load text / clock objects & bundled custom fonts
     for (const auto& tDef : scene_.texts) {
         if (!hasScripts && (!tDef.visible || tDef.alpha <= 0.001f)) continue;
+        if (!tDef.fontFile.empty() && tDef.fontFile.rfind("systemfont_", 0) != 0 &&
+            loadedFontFamilies_.find(tDef.fontFile) == loadedFontFamilies_.end()) {
+            std::filesystem::path fp = scene_.rootDir / tDef.fontFile;
+            if (!std::filesystem::exists(fp) && std::filesystem::exists(fp.parent_path())) {
+                std::string want = fp.filename().string();
+                std::transform(want.begin(), want.end(), want.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+                std::error_code ec;
+                for (const auto& entry : std::filesystem::directory_iterator(fp.parent_path(), ec)) {
+                    if (!entry.is_regular_file(ec)) continue;
+                    std::string got = entry.path().filename().string();
+                    std::transform(got.begin(), got.end(), got.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+                    if (got == want) { fp = entry.path(); break; }
+                }
+            }
+            if (std::filesystem::exists(fp)) {
+                int fid = QFontDatabase::addApplicationFont(QString::fromStdString(fp.string()));
+                if (fid >= 0) {
+                    loadedFontIds_.push_back(fid);
+                    QStringList fams = QFontDatabase::applicationFontFamilies(fid);
+                    if (!fams.isEmpty()) {
+                        loadedFontFamilies_[tDef.fontFile] = fams.first();
+                    }
+                }
+            }
+        }
         RuntimeTextObject rt;
         rt.def = tDef;
         texts_.push_back(std::move(rt));
@@ -520,6 +605,123 @@ void SceneRenderer::setBlendMode(QOpenGLFunctions_3_3_Core* gl, const std::strin
     }
 }
 
+void SceneRenderer::buildPassUniformCache(QOpenGLFunctions_3_3_Core* gl, RuntimeEffectPass& pass) {
+    PassUniformCache& c = pass.ucache;
+    GLuint prog = pass.shader.program;
+
+    c.locMvp = gl->glGetUniformLocation(prog, "g_ModelViewProjectionMatrix");
+    c.locEffMvp = gl->glGetUniformLocation(prog, "g_EffectModelViewProjectionMatrix");
+    c.locEffMvpInv = gl->glGetUniformLocation(prog, "g_EffectModelViewProjectionMatrixInverse");
+    c.locEffTexProj = gl->glGetUniformLocation(prog, "g_EffectTextureProjectionMatrix");
+    c.locEffTexProjInv = gl->glGetUniformLocation(prog, "g_EffectTextureProjectionMatrixInverse");
+    c.locTime = gl->glGetUniformLocation(prog, "g_Time");
+    c.locFrametime = gl->glGetUniformLocation(prog, "g_Frametime");
+    c.locPointerPos = gl->glGetUniformLocation(prog, "g_PointerPosition");
+    c.locPointerLast = gl->glGetUniformLocation(prog, "g_PointerPositionLast");
+    c.locPointerState = gl->glGetUniformLocation(prog, "g_PointerState");
+    c.locParallaxPos = gl->glGetUniformLocation(prog, "g_ParallaxPosition");
+    c.locTexelSize = gl->glGetUniformLocation(prog, "g_TexelSize");
+    c.locScreen = gl->glGetUniformLocation(prog, "g_Screen");
+
+    c.locAudio16L = gl->glGetUniformLocation(prog, "g_AudioSpectrum16Left");
+    c.locAudio16R = gl->glGetUniformLocation(prog, "g_AudioSpectrum16Right");
+    c.locAudio32L = gl->glGetUniformLocation(prog, "g_AudioSpectrum32Left");
+    c.locAudio32R = gl->glGetUniformLocation(prog, "g_AudioSpectrum32Right");
+    c.locAudio64L = gl->glGetUniformLocation(prog, "g_AudioSpectrum64Left");
+    c.locAudio64R = gl->glGetUniformLocation(prog, "g_AudioSpectrum64Right");
+
+    for (int unit = 0; unit < 8; ++unit) {
+        std::string uname = "g_Texture" + std::to_string(unit);
+        std::string rname = uname + "Resolution";
+        c.locTex[unit] = gl->glGetUniformLocation(prog, uname.c_str());
+        c.locTexRes[unit] = gl->glGetUniformLocation(prog, rname.c_str());
+
+        if (unit == 0) {
+            c.bindMode[0] = 0;
+            if (auto bit = pass.def.binds.find(0); bit != pass.def.binds.end()) {
+                if (bit->second != "previous" && bit->second != "_rt_FullFrameBuffer") {
+                    c.bindMode[0] = 1;
+                    c.bindFboName[0] = bit->second;
+                }
+            }
+            continue;
+        }
+
+        if (c.locTex[unit] >= 0 || c.locTexRes[unit] >= 0) {
+            auto bit = pass.def.binds.find(unit);
+            if (bit != pass.def.binds.end()) {
+                if (bit->second == "previous" || bit->second == "_rt_FullFrameBuffer") {
+                    c.bindMode[unit] = 0;
+                } else {
+                    c.bindMode[unit] = 1;
+                    c.bindFboName[unit] = bit->second;
+                }
+            } else {
+                auto slotIt = pass.shader.textureSlots.find(unit);
+                bool isFullFb = (slotIt != pass.shader.textureSlots.end() && slotIt->second.defaultTex == "_rt_FullFrameBuffer") ||
+                                (unit < (int)pass.def.textures.size() && pass.def.textures[unit] == "_rt_FullFrameBuffer");
+                if (isFullFb) {
+                    c.bindMode[unit] = 0;
+                } else {
+                    c.bindMode[unit] = 2;
+                    TextureResource tex = (unit < (int)pass.boundTextures.size()) ? pass.boundTextures[unit] : TextureResource{};
+                    if (tex.id == 0) tex = textures_.getOrLoad(gl, "util/white");
+                    c.resolvedTex[unit] = tex;
+                }
+            }
+        }
+    }
+
+    for (const auto& u : pass.shader.uniforms) {
+        if (u.type == "sampler2D" || u.type == "mat4" || u.type == "mat3") continue;
+        if (u.glslName == "g_Time" || u.glslName == "g_Frametime" ||
+            u.glslName == "g_PointerPosition" || u.glslName == "g_PointerPositionLast" ||
+            u.glslName == "g_PointerState" || u.glslName == "g_ParallaxPosition" ||
+            u.glslName == "g_TexelSize" || u.glslName == "g_Screen") continue;
+        if (u.glslName.rfind("g_AudioSpectrum", 0) == 0 || u.glslName.rfind("g_Texture", 0) == 0) continue;
+
+        GLint loc = gl->glGetUniformLocation(prog, u.glslName.c_str());
+        if (loc < 0) continue;
+
+        CachedCustomUniform cu;
+        cu.loc = loc;
+        if (u.type == "float") cu.kind = 0;
+        else if (u.type == "int") cu.kind = 1;
+        else if (u.type == "vec2") cu.kind = 2;
+        else if (u.type == "vec3") cu.kind = 3;
+        else if (u.type == "vec4") cu.kind = 4;
+        else continue;
+
+        bool foundAudio = false;
+        if (!u.materialKey.empty()) {
+            auto sit = pass.def.audioScripts.find(u.materialKey);
+            if (sit != pass.def.audioScripts.end() && sit->second.enabled) {
+                cu.hasAudio = true;
+                cu.audio = sit->second;
+                foundAudio = true;
+            }
+        }
+        if (!foundAudio) {
+            std::vector<float> vals;
+            if (!u.materialKey.empty()) {
+                auto it = pass.def.constantShaderValues.find(u.materialKey);
+                if (it != pass.def.constantShaderValues.end()) {
+                    vals = parseWeFloatValues(it->second);
+                }
+            }
+            if (vals.empty() && !u.defaultValue.is_null()) {
+                vals = parseWeFloatValues(u.defaultValue);
+            }
+            if (vals.empty()) continue;
+            cu.vals[0] = vals[0];
+            cu.vals[1] = (vals.size() > 1) ? vals[1] : vals[0];
+            cu.vals[2] = (vals.size() > 2) ? vals[2] : vals[0];
+            cu.vals[3] = (vals.size() > 3) ? vals[3] : 1.0f;
+        }
+        c.customUniforms.push_back(std::move(cu));
+    }
+}
+
 void SceneRenderer::bindUniformsForPass(
     QOpenGLFunctions_3_3_Core* gl,
     RuntimeEffectPass& pass,
@@ -535,182 +737,97 @@ void SceneRenderer::bindUniformsForPass(
     float pointerY,
     bool pointerDown)
 {
-    GLuint prog = pass.shader.program;
-    gl->glUseProgram(prog);
+    PassUniformCache& c = pass.ucache;
+    gl->glUseProgram(pass.shader.program);
 
     float idMat[16];
     makeIdentityRowMat(idMat);
-    for (const char* mname : {
-             "g_ModelViewProjectionMatrix",
-             "g_EffectModelViewProjectionMatrix",
-             "g_EffectModelViewProjectionMatrixInverse",
-             "g_EffectTextureProjectionMatrix",
-             "g_EffectTextureProjectionMatrixInverse"}) {
-        if (GLint loc = gl->glGetUniformLocation(prog, mname); loc >= 0) {
-            gl->glUniformMatrix4fv(loc, 1, GL_FALSE, idMat);
-        }
-    }
-    if (GLint loc = gl->glGetUniformLocation(prog, "g_Time"); loc >= 0) {
-        gl->glUniform1f(loc, (float)elapsedTime_);
-    }
-    if (GLint loc = gl->glGetUniformLocation(prog, "g_Frametime"); loc >= 0) {
-        gl->glUniform1f(loc, dt);
-    }
-    if (GLint loc = gl->glGetUniformLocation(prog, "g_PointerPosition"); loc >= 0) {
-        gl->glUniform2f(loc, pointerX, pointerY);
-    }
-    if (GLint loc = gl->glGetUniformLocation(prog, "g_PointerPositionLast"); loc >= 0) {
-        gl->glUniform2f(loc, lastSmoothPtrX_, lastSmoothPtrY_);
-    }
-    if (GLint loc = gl->glGetUniformLocation(prog, "g_PointerState"); loc >= 0) {
-        gl->glUniform4f(loc, pointerX, pointerY, pointerDown ? 1.0f : 0.0f, 0.0f);
-    }
-    if (GLint loc = gl->glGetUniformLocation(prog, "g_ParallaxPosition"); loc >= 0) {
-        gl->glUniform2f(loc, pointerX, pointerY);
-    }
-    if (GLint loc = gl->glGetUniformLocation(prog, "g_TexelSize"); loc >= 0) {
-        gl->glUniform2f(loc, 1.0f / std::max(1, outW), 1.0f / std::max(1, outH));
-    }
-    if (GLint loc = gl->glGetUniformLocation(prog, "g_Screen"); loc >= 0) {
-        gl->glUniform3f(loc, (float)fboWidth_, (float)fboHeight_, (float)fboWidth_ / std::max(1.0f, (float)fboHeight_));
-    }
+    if (c.locMvp >= 0) gl->glUniformMatrix4fv(c.locMvp, 1, GL_FALSE, idMat);
+    if (c.locEffMvp >= 0) gl->glUniformMatrix4fv(c.locEffMvp, 1, GL_FALSE, idMat);
+    if (c.locEffMvpInv >= 0) gl->glUniformMatrix4fv(c.locEffMvpInv, 1, GL_FALSE, idMat);
+    if (c.locEffTexProj >= 0) gl->glUniformMatrix4fv(c.locEffTexProj, 1, GL_FALSE, idMat);
+    if (c.locEffTexProjInv >= 0) gl->glUniformMatrix4fv(c.locEffTexProjInv, 1, GL_FALSE, idMat);
 
-    // Audio spectrum uniforms
-    if (GLint loc = gl->glGetUniformLocation(prog, "g_AudioSpectrum16Left"); loc >= 0)
-        gl->glUniform1fv(loc, 16, audio.left16.data());
-    if (GLint loc = gl->glGetUniformLocation(prog, "g_AudioSpectrum16Right"); loc >= 0)
-        gl->glUniform1fv(loc, 16, audio.right16.data());
-    if (GLint loc = gl->glGetUniformLocation(prog, "g_AudioSpectrum32Left"); loc >= 0)
-        gl->glUniform1fv(loc, 32, audio.left32.data());
-    if (GLint loc = gl->glGetUniformLocation(prog, "g_AudioSpectrum32Right"); loc >= 0)
-        gl->glUniform1fv(loc, 32, audio.right32.data());
-    if (GLint loc = gl->glGetUniformLocation(prog, "g_AudioSpectrum64Left"); loc >= 0)
-        gl->glUniform1fv(loc, 64, audio.left64.data());
-    if (GLint loc = gl->glGetUniformLocation(prog, "g_AudioSpectrum64Right"); loc >= 0)
-        gl->glUniform1fv(loc, 64, audio.right64.data());
+    if (c.locTime >= 0) gl->glUniform1f(c.locTime, (float)elapsedTime_);
+    if (c.locFrametime >= 0) gl->glUniform1f(c.locFrametime, dt);
+    if (c.locPointerPos >= 0) gl->glUniform2f(c.locPointerPos, pointerX, pointerY);
+    if (c.locPointerLast >= 0) gl->glUniform2f(c.locPointerLast, lastSmoothPtrX_, lastSmoothPtrY_);
+    if (c.locPointerState >= 0) gl->glUniform4f(c.locPointerState, pointerX, pointerY, pointerDown ? 1.0f : 0.0f, 0.0f);
+    if (c.locParallaxPos >= 0) gl->glUniform2f(c.locParallaxPos, pointerX, pointerY);
+    if (c.locTexelSize >= 0) gl->glUniform2f(c.locTexelSize, 1.0f / std::max(1, outW), 1.0f / std::max(1, outH));
+    if (c.locScreen >= 0) gl->glUniform3f(c.locScreen, (float)fboWidth_, (float)fboHeight_, (float)fboWidth_ / std::max(1.0f, (float)fboHeight_));
 
-    auto resolveBind = [&](const std::string& bname, GLuint& outTex, int& tw, int& th) -> bool {
-        if (bname == "previous" || bname == "_rt_FullFrameBuffer") {
-            outTex = prevTex;
-            tw = prevW;
-            th = prevH;
-            return true;
-        }
-        if (auto it = customFbos.find(bname); it != customFbos.end() && it->second.tex != 0) {
-            outTex = it->second.tex;
-            tw = it->second.width;
-            th = it->second.height;
-            return true;
-        }
-        return false;
-    };
+    if (c.locAudio16L >= 0) gl->glUniform1fv(c.locAudio16L, 16, audio.left16.data());
+    if (c.locAudio16R >= 0) gl->glUniform1fv(c.locAudio16R, 16, audio.right16.data());
+    if (c.locAudio32L >= 0) gl->glUniform1fv(c.locAudio32L, 32, audio.left32.data());
+    if (c.locAudio32R >= 0) gl->glUniform1fv(c.locAudio32R, 32, audio.right32.data());
+    if (c.locAudio64L >= 0) gl->glUniform1fv(c.locAudio64L, 64, audio.left64.data());
+    if (c.locAudio64R >= 0) gl->glUniform1fv(c.locAudio64R, 64, audio.right64.data());
 
     // Bind g_Texture0
     GLuint tex0 = prevTex;
     int tex0W = prevW, tex0H = prevH;
-    if (auto bit = pass.def.binds.find(0); bit != pass.def.binds.end()) {
-        resolveBind(bit->second, tex0, tex0W, tex0H);
+    if (c.bindMode[0] == 1) {
+        if (auto it = customFbos.find(c.bindFboName[0]); it != customFbos.end() && it->second.tex != 0) {
+            tex0 = it->second.tex;
+            tex0W = it->second.width;
+            tex0H = it->second.height;
+        }
     }
     gl->glActiveTexture(GL_TEXTURE0);
     gl->glBindTexture(GL_TEXTURE_2D, tex0);
-    if (GLint loc = gl->glGetUniformLocation(prog, "g_Texture0"); loc >= 0) {
-        gl->glUniform1i(loc, 0);
-    }
-    if (GLint loc = gl->glGetUniformLocation(prog, "g_Texture0Resolution"); loc >= 0) {
-        gl->glUniform4f(loc, (float)tex0W, (float)tex0H, (float)tex0W, (float)tex0H);
-    }
+    if (c.locTex[0] >= 0) gl->glUniform1i(c.locTex[0], 0);
+    if (c.locTexRes[0] >= 0) gl->glUniform4f(c.locTexRes[0], (float)tex0W, (float)tex0H, (float)tex0W, (float)tex0H);
 
     // Bind g_Texture1..7
     for (int unit = 1; unit < 8; ++unit) {
-        std::string uname = "g_Texture" + std::to_string(unit);
-        std::string rname = uname + "Resolution";
-        GLint loc = gl->glGetUniformLocation(prog, uname.c_str());
-        GLint rloc = gl->glGetUniformLocation(prog, rname.c_str());
-        if (loc >= 0 || rloc >= 0) {
-            GLuint texId = 0;
-            int tw = prevW, th = prevH;
-            auto bit = pass.def.binds.find(unit);
-            if (bit != pass.def.binds.end() && resolveBind(bit->second, texId, tw, th)) {
-                // Resolved from custom FBO or previous
+        GLint loc = c.locTex[unit];
+        GLint rloc = c.locTexRes[unit];
+        if (loc < 0 && rloc < 0) continue;
+
+        GLuint texId = prevTex;
+        int tw = prevW, th = prevH;
+        if (c.bindMode[unit] == 1) {
+            if (auto it = customFbos.find(c.bindFboName[unit]); it != customFbos.end() && it->second.tex != 0) {
+                texId = it->second.tex;
+                tw = it->second.width;
+                th = it->second.height;
             } else {
-                auto slotIt = pass.shader.textureSlots.find(unit);
-                bool isFullFb = (slotIt != pass.shader.textureSlots.end() && slotIt->second.defaultTex == "_rt_FullFrameBuffer") ||
-                                (unit < (int)pass.def.textures.size() && pass.def.textures[unit] == "_rt_FullFrameBuffer");
-                if (isFullFb) {
-                    texId = prevTex;
-                } else {
-                    TextureResource tex = pass.boundTextures[unit];
-                    if (tex.id == 0) tex = textures_.getOrLoad(gl, "util/white");
-                    texId = tex.id;
-                    tw = tex.width;
-                    th = tex.height;
-                }
+                texId = 0;
             }
-            if (loc >= 0) {
-                gl->glActiveTexture(GL_TEXTURE0 + unit);
-                gl->glBindTexture(GL_TEXTURE_2D, texId);
-                gl->glUniform1i(loc, unit);
-            }
-            if (rloc >= 0) {
-                gl->glUniform4f(rloc, (float)tw, (float)th, (float)tw, (float)th);
-            }
+        } else if (c.bindMode[unit] == 2) {
+            texId = c.resolvedTex[unit].id;
+            tw = c.resolvedTex[unit].width;
+            th = c.resolvedTex[unit].height;
+        }
+        if (loc >= 0) {
+            gl->glActiveTexture(GL_TEXTURE0 + unit);
+            gl->glBindTexture(GL_TEXTURE_2D, texId);
+            gl->glUniform1i(loc, unit);
+        }
+        if (rloc >= 0) {
+            gl->glUniform4f(rloc, (float)tw, (float)th, (float)tw, (float)th);
         }
     }
 
-    // Apply uniform defaults & scene constantshadervalues
-    for (const auto& u : pass.shader.uniforms) {
-        if (u.type == "sampler2D" || u.type == "mat4" || u.type == "mat3") continue;
-        if (u.glslName == "g_Time" || u.glslName == "g_Frametime" ||
-            u.glslName == "g_PointerPosition" || u.glslName == "g_PointerPositionLast" ||
-            u.glslName == "g_PointerState" || u.glslName == "g_ParallaxPosition" ||
-            u.glslName == "g_TexelSize" || u.glslName == "g_Screen") continue;
-        if (u.glslName.rfind("g_AudioSpectrum", 0) == 0 || u.glslName.rfind("g_Texture", 0) == 0) continue;
-
-        GLint loc = gl->glGetUniformLocation(prog, u.glslName.c_str());
-        if (loc < 0) continue;
-
-        std::vector<float> vals;
-        bool found = false;
-
-        // Check if driven by an audio script binding
-        if (!u.materialKey.empty()) {
-            auto sit = pass.def.audioScripts.find(u.materialKey);
-            if (sit != pass.def.audioScripts.end() && sit->second.enabled) {
-                auto& b = sit->second;
-                int f = std::clamp(b.frequency, 0, 15);
-                float avg = 0.5f * (audio.left16[f] + audio.right16[f]);
-                float delta = avg - b.smoothState;
-                b.smoothState += delta * std::min(1.0f, dt * b.smoothing);
-                b.smoothState = std::clamp(b.smoothState, 0.0f, 1.0f);
-                float outVal = b.baseValue * (b.smoothState * (b.maxValue - b.minValue) + b.minValue);
-                vals = {outVal};
-                found = true;
-            }
+    // Apply cached custom uniforms & live audio bindings
+    for (auto& cu : c.customUniforms) {
+        float v0 = cu.vals[0];
+        if (cu.hasAudio) {
+            auto& b = cu.audio;
+            int f = std::clamp(b.frequency, 0, 15);
+            float avg = 0.5f * (audio.left16[f] + audio.right16[f]);
+            float delta = avg - b.smoothState;
+            b.smoothState += delta * std::min(1.0f, dt * b.smoothing);
+            b.smoothState = std::clamp(b.smoothState, 0.0f, 1.0f);
+            v0 = b.baseValue * (b.smoothState * (b.maxValue - b.minValue) + b.minValue);
         }
-
-        if (!found && !u.materialKey.empty()) {
-            auto it = pass.def.constantShaderValues.find(u.materialKey);
-            if (it != pass.def.constantShaderValues.end()) {
-                vals = parseWeFloatValues(it->second);
-                found = !vals.empty();
-            }
-        }
-        if (!found && !u.defaultValue.is_null()) {
-            vals = parseWeFloatValues(u.defaultValue);
-        }
-        if (vals.empty()) continue;
-
-        if (u.type == "float") {
-            gl->glUniform1f(loc, vals[0]);
-        } else if (u.type == "int") {
-            gl->glUniform1i(loc, (int)vals[0]);
-        } else if (u.type == "vec2") {
-            gl->glUniform2f(loc, vals[0], vals.size() > 1 ? vals[1] : vals[0]);
-        } else if (u.type == "vec3") {
-            gl->glUniform3f(loc, vals[0], vals.size() > 1 ? vals[1] : vals[0], vals.size() > 2 ? vals[2] : vals[0]);
-        } else if (u.type == "vec4") {
-            gl->glUniform4f(loc, vals[0], vals.size() > 1 ? vals[1] : vals[0],
-                            vals.size() > 2 ? vals[2] : vals[0], vals.size() > 3 ? vals[3] : 1.0f);
+        switch (cu.kind) {
+            case 0: gl->glUniform1f(cu.loc, v0); break;
+            case 1: gl->glUniform1i(cu.loc, (int)v0); break;
+            case 2: gl->glUniform2f(cu.loc, v0, cu.vals[1]); break;
+            case 3: gl->glUniform3f(cu.loc, v0, cu.vals[1], cu.vals[2]); break;
+            case 4: gl->glUniform4f(cu.loc, v0, cu.vals[1], cu.vals[2], cu.vals[3]); break;
         }
     }
 }
@@ -725,6 +842,7 @@ void SceneRenderer::render(
     bool pointerDown)
 {
     elapsedTime_ += dt;
+    ++frameSeq_;
     if (!ptrInitialized_) {
         smoothPtrX_ = pointerX;
         smoothPtrY_ = pointerY;
@@ -741,8 +859,53 @@ void SceneRenderer::render(
 
     if (scriptEngine_.hasScripts()) {
         scriptEngine_.update(dt, elapsedTime_, audio, pointerX, pointerY, pointerDown);
+        for (auto& rm : models_) {
+            if (const auto* n = scriptEngine_.findNode(rm.def.id)) {
+                rm.def.visible = n->worldVisible;
+                rm.def.origin = n->worldOrigin;
+                rm.def.scale = n->worldScale;
+                rm.def.angles = n->worldAngles;
+                rm.def.alpha = n->localAlpha;
+            }
+        }
+        for (auto& img : images_) {
+            if (const auto* n = scriptEngine_.findNode(img.def.id)) {
+                img.def.visible = n->worldVisible;
+                img.def.origin = n->worldOrigin;
+                img.def.scale = n->worldScale;
+                img.def.angles = n->worldAngles;
+                img.def.alpha = n->localAlpha;
+                img.def.color = n->localColor;
+                img.scriptTexFrame = n->textureFrame;
+            }
+        }
     }
-    textures_.updateVideos(dt, gl);
+
+    // Update only video textures currently visible in the scene before rendering FBOs
+    for (const auto& rm : models_) {
+        if (rm.valid && rm.def.visible && rm.def.alpha > 0.001f && rm.baseTex.isVideo) {
+            textures_.updateVideoIfNeeded(rm.baseTex.id, frameSeq_, dt, gl);
+        }
+    }
+    for (const auto& img : images_) {
+        if (!img.def.visible) continue;
+        bool canGen = (img.def.isSolidLayer || img.def.isComposeLayer) && !img.activePasses.empty();
+        if (img.def.alpha <= 0.001f && !canGen) continue;
+        if ((img.def.isFullscreenLayer || img.def.isComposeLayer) && img.activePasses.empty()) continue;
+        if (img.def.isSolidLayer && (img.hasFailedEffect || (img.def.hadEffects && img.activePasses.empty()))) continue;
+        if (img.baseTex.isVideo) {
+            textures_.updateVideoIfNeeded(img.baseTex.id, frameSeq_, dt, gl);
+        }
+        for (const auto& pass : img.activePasses) {
+            for (int unit = 1; unit < 8; ++unit) {
+                if (pass.ucache.bindMode[unit] == 2 && pass.ucache.resolvedTex[unit].isVideo) {
+                    textures_.updateVideoIfNeeded(pass.ucache.resolvedTex[unit].id, frameSeq_, dt, gl);
+                }
+            }
+        }
+    }
+    textures_.releaseIdleVideos(frameSeq_, dt, gl);
+
     ensureFbos(gl, viewWidth_, viewHeight_);
 
     // 1. Clear main scene FBO
@@ -776,68 +939,71 @@ void SceneRenderer::render(
         float objMat[16];
         makeModel3DPerspRowMat(objMat, viewProjMat, rm.def.origin, rm.def.scale, rm.def.angles);
         gl->glUseProgram(progGenericImage_);
-        gl->glUniformMatrix4fv(gl->glGetUniformLocation(progGenericImage_, "g_ModelViewProjectionMatrix"), 1, GL_FALSE, objMat);
-        gl->glUniform4f(gl->glGetUniformLocation(progGenericImage_, "g_UvRect"), 0.0f, 0.0f, 1.0f, 1.0f);
-        gl->glUniform1f(gl->glGetUniformLocation(progGenericImage_, "g_Alpha"), rm.def.alpha);
-        gl->glUniform3f(gl->glGetUniformLocation(progGenericImage_, "g_Color"), rm.def.color.x, rm.def.color.y, rm.def.color.z);
+        gl->glUniformMatrix4fv(genLocMvp_, 1, GL_FALSE, objMat);
+        gl->glUniform4f(genLocUvRect_, 0.0f, 0.0f, 1.0f, 1.0f);
+        gl->glUniform1f(genLocAlpha_, rm.def.alpha);
+        gl->glUniform3f(genLocColor_, rm.def.color.x, rm.def.color.y, rm.def.color.z);
         gl->glActiveTexture(GL_TEXTURE0);
         gl->glBindTexture(GL_TEXTURE_2D, rm.baseTex.id);
-        gl->glUniform1i(gl->glGetUniformLocation(progGenericImage_, "g_Texture0"), 0);
+        gl->glUniform1i(genLocTex0_, 0);
         gl->glBindVertexArray(rm.vao);
         gl->glDrawElements(GL_TRIANGLES, (GLsizei)rm.model.indices.size(), GL_UNSIGNED_INT, nullptr);
     };
 
-    for (auto& rm : models_) {
-        if (scriptEngine_.hasScripts()) {
-            if (const auto* n = scriptEngine_.findNode(rm.def.id)) {
-                rm.def.visible = n->worldVisible;
-                rm.def.origin = n->worldOrigin;
-                rm.def.scale = n->worldScale;
-                rm.def.angles = n->worldAngles;
-                rm.def.alpha = n->localAlpha;
-            }
-        }
-    }
-
     if (!models_.empty()) {
+        // Draw skyboxes behind scene without depth testing/writing
+        gl->glDisable(GL_DEPTH_TEST);
+        gl->glDepthMask(GL_FALSE);
+        for (const auto& rm : models_) {
+            if (!rm.valid || !rm.def.visible || rm.def.alpha <= 0.001f || rm.def.blending != "normal") continue;
+            if (!isSkyboxScaleOrName(rm.def)) continue;
+            drawModelObj(rm, "normal");
+        }
         gl->glEnable(GL_DEPTH_TEST);
         gl->glDepthFunc(GL_LEQUAL);
         gl->glDepthMask(GL_TRUE);
         for (const auto& rm : models_) {
             if (!rm.valid || !rm.def.visible || rm.def.alpha <= 0.001f || rm.def.blending != "normal") continue;
+            if (isSkyboxScaleOrName(rm.def)) continue;
             drawModelObj(rm, "normal");
         }
         gl->glDisable(GL_DEPTH_TEST);
     }
 
-    struct DrawItem {
-        int order;
-        int kind; // 0 = image, 1 = particle, 2 = text, 3 = translucent 3D model
-        size_t idx;
-    };
-    std::vector<DrawItem> drawList;
-    drawList.reserve(images_.size() + particles_.size() + texts_.size() + models_.size());
-    for (size_t i = 0; i < images_.size(); ++i) drawList.push_back({images_[i].def.renderOrder, 0, i});
-    for (size_t i = 0; i < particles_.size(); ++i) drawList.push_back({particles_[i].system.def().renderOrder, 1, i});
-    for (size_t i = 0; i < texts_.size(); ++i) drawList.push_back({texts_[i].def.renderOrder, 2, i});
+    drawList_.clear();
+    drawList_.reserve(images_.size() + particles_.size() + texts_.size() + models_.size());
+    for (size_t i = 0; i < images_.size(); ++i) drawList_.push_back({images_[i].def.renderOrder, 0, i});
+    for (size_t i = 0; i < particles_.size(); ++i) drawList_.push_back({particles_[i].system.def().renderOrder, 1, i});
+    for (size_t i = 0; i < texts_.size(); ++i) drawList_.push_back({texts_[i].def.renderOrder, 2, i});
     for (size_t i = 0; i < models_.size(); ++i) {
         if (models_[i].valid && models_[i].def.blending != "normal") {
-            drawList.push_back({models_[i].def.renderOrder, 3, i});
+            drawList_.push_back({models_[i].def.renderOrder, 3, i});
         }
     }
-    std::sort(drawList.begin(), drawList.end(), [](const DrawItem& a, const DrawItem& b) { return a.order < b.order; });
+    std::sort(drawList_.begin(), drawList_.end(), [](const DrawItem& a, const DrawItem& b) { return a.order < b.order; });
 
-    for (const auto& item : drawList) {
+    for (const auto& item : drawList_) {
         if (item.kind == 3) {
             const auto& rm = models_[item.idx];
             if (!rm.valid || !rm.def.visible || rm.def.alpha <= 0.001f) continue;
             gl->glBindFramebuffer(GL_FRAMEBUFFER, sceneFbo_.fbo);
             gl->glViewport(0, 0, fboWidth_, fboHeight_);
+            if (isSkyboxScaleOrName(rm.def)) {
+                gl->glDisable(GL_DEPTH_TEST);
+                gl->glDepthMask(GL_FALSE);
+            } else {
+                gl->glEnable(GL_DEPTH_TEST);
+                gl->glDepthFunc(GL_LEQUAL);
+                gl->glDepthMask(GL_FALSE);
+            }
             drawModelObj(rm, rm.def.blending);
+            gl->glDepthMask(GL_TRUE);
+            gl->glDisable(GL_DEPTH_TEST);
             continue;
         }
         if (item.kind == 2) {
             auto& rt = texts_[item.idx];
+            bool textDrivenByScript = false;
             if (scriptEngine_.hasScripts()) {
                 if (const auto* n = scriptEngine_.findNode(rt.def.id)) {
                     rt.def.visible = n->worldVisible;
@@ -846,14 +1012,15 @@ void SceneRenderer::render(
                     rt.def.angles = n->worldAngles;
                     rt.def.alpha = n->localAlpha;
                     rt.def.color = n->localColor;
-                    if (rt.def.hasTextScript) {
+                    if (rt.def.hasTextScript && n->hasWorkingTextScript) {
                         rt.def.text = n->localText;
+                        textDrivenByScript = true;
                     }
                 }
             }
             if (!rt.def.visible || rt.def.alpha <= 0.001f) continue;
             std::string curStr = rt.def.text;
-            if (!rt.def.clockMode.empty()) {
+            if (!textDrivenByScript && !rt.def.clockMode.empty()) {
                 QDateTime now = QDateTime::currentDateTime();
                 if (rt.def.clockMode == "hms") {
                     curStr = now.toString("HH:mm:ss").toStdString();
@@ -886,9 +1053,15 @@ void SceneRenderer::render(
 
             if (curStr != rt.lastRenderedText || rt.texId == 0) {
                 rt.lastRenderedText = curStr;
-                // Wallpaper Engine pointsize maps to ~3.6x scene pixels on orthographic canvas
-                int pxSize = std::clamp((int)std::round(rt.def.pointSize * 3.6f), 14, 512);
-                QFont font("Noto Sans", 12, QFont::DemiBold);
+                // Wallpaper Engine pointsize maps to ~3.0x scene pixels on canvas
+                int pxSize = std::clamp((int)std::round(rt.def.pointSize * 3.0f), 14, 512);
+                QFont font;
+                if (auto fit = loadedFontFamilies_.find(rt.def.fontFile); fit != loadedFontFamilies_.end()) {
+                    font = QFont(fit->second, 12, QFont::Normal);
+                    font.setFamilies(QStringList{fit->second, QStringLiteral("Noto Sans CJK SC"), QStringLiteral("Noto Sans")});
+                } else {
+                    font = QFont("Noto Sans", 12, QFont::DemiBold);
+                }
                 font.setPixelSize(pxSize);
                 QFontMetrics fm(font);
                 QString qtxt = QString::fromStdString(curStr);
@@ -939,13 +1112,13 @@ void SceneRenderer::render(
                                          alignedOrig, {(float)rt.texW, (float)rt.texH}, rt.def.scale, rt.def.angles.z);
                 }
                 gl->glUseProgram(progGenericImage_);
-                gl->glUniformMatrix4fv(gl->glGetUniformLocation(progGenericImage_, "g_ModelViewProjectionMatrix"), 1, GL_FALSE, objMat);
-                gl->glUniform4f(gl->glGetUniformLocation(progGenericImage_, "g_UvRect"), 0.0f, 0.0f, 1.0f, 1.0f);
-                gl->glUniform1f(gl->glGetUniformLocation(progGenericImage_, "g_Alpha"), rt.def.alpha);
-                gl->glUniform3f(gl->glGetUniformLocation(progGenericImage_, "g_Color"), rt.def.color.x, rt.def.color.y, rt.def.color.z);
+                gl->glUniformMatrix4fv(genLocMvp_, 1, GL_FALSE, objMat);
+                gl->glUniform4f(genLocUvRect_, 0.0f, 0.0f, 1.0f, 1.0f);
+                gl->glUniform1f(genLocAlpha_, rt.def.alpha);
+                gl->glUniform3f(genLocColor_, rt.def.color.x, rt.def.color.y, rt.def.color.z);
                 gl->glActiveTexture(GL_TEXTURE0);
                 gl->glBindTexture(GL_TEXTURE_2D, rt.texId);
-                gl->glUniform1i(gl->glGetUniformLocation(progGenericImage_, "g_Texture0"), 0);
+                gl->glUniform1i(genLocTex0_, 0);
                 gl->glBindVertexArray(quadVao_);
                 gl->glDrawArrays(GL_TRIANGLES, 0, 6);
             }
@@ -970,11 +1143,11 @@ void SceneRenderer::render(
             gl->glViewport(0, 0, fboWidth_, fboHeight_);
             setBlendMode(gl, rp.system.def().blending);
             gl->glUseProgram(progParticle_);
-            gl->glUniformMatrix4fv(gl->glGetUniformLocation(progParticle_, "g_ViewProj"), 1, GL_FALSE, viewProjMat);
-            gl->glUniform1f(gl->glGetUniformLocation(progParticle_, "g_Overbright"), rp.system.def().overbright);
+            gl->glUniformMatrix4fv(partLocViewProj_, 1, GL_FALSE, viewProjMat);
+            gl->glUniform1f(partLocOverbright_, rp.system.def().overbright);
             gl->glActiveTexture(GL_TEXTURE0);
             gl->glBindTexture(GL_TEXTURE_2D, rp.tex.id);
-            gl->glUniform1i(gl->glGetUniformLocation(progParticle_, "g_Texture0"), 0);
+            gl->glUniform1i(partLocTex0_, 0);
 
             gl->glBindVertexArray(particleVao_);
             gl->glBindBuffer(GL_ARRAY_BUFFER, particleInstVbo_);
@@ -985,17 +1158,9 @@ void SceneRenderer::render(
         }
 
         auto& img = images_[item.idx];
-        if (scriptEngine_.hasScripts()) {
-            if (const auto* n = scriptEngine_.findNode(img.def.id)) {
-                img.def.visible = n->worldVisible;
-                img.def.origin = n->worldOrigin;
-                img.def.scale = n->worldScale;
-                img.def.angles = n->worldAngles;
-                img.def.alpha = n->localAlpha;
-                img.def.color = n->localColor;
-            }
-        }
-        if (!img.def.visible || img.def.alpha <= 0.001f) continue;
+        if (!img.def.visible) continue;
+        bool canGenerateFromZeroAlpha = (img.def.isSolidLayer || img.def.isComposeLayer) && !img.activePasses.empty();
+        if (img.def.alpha <= 0.001f && !canGenerateFromZeroAlpha) continue;
         if ((img.def.isFullscreenLayer || img.def.isComposeLayer) && img.activePasses.empty()) {
             continue;
         }
@@ -1026,22 +1191,15 @@ void SceneRenderer::render(
                                      alignedOrig, img.def.size, img.def.scale, img.def.angles.z);
             }
             gl->glUseProgram(progGenericImage_);
-            gl->glUniformMatrix4fv(gl->glGetUniformLocation(progGenericImage_, "g_ModelViewProjectionMatrix"), 1, GL_FALSE, objMat);
-            float u0 = 0.0f, v0 = 0.0f, uS = 1.0f, vS = 1.0f;
-            if (!img.baseTex.frames.empty() && img.baseTex.totalDuration > 0.0f) {
-                double t = std::fmod(elapsedTime_, (double)img.baseTex.totalDuration);
-                size_t fi = (size_t)(t / img.baseTex.frames[0].duration) % img.baseTex.frames.size();
-                u0 = img.baseTex.frames[fi].u0;
-                v0 = img.baseTex.frames[fi].v0;
-                uS = img.baseTex.frames[fi].uScale;
-                vS = img.baseTex.frames[fi].vScale;
-            }
-            gl->glUniform4f(gl->glGetUniformLocation(progGenericImage_, "g_UvRect"), u0, v0, uS, vS);
-            gl->glUniform1f(gl->glGetUniformLocation(progGenericImage_, "g_Alpha"), img.def.alpha);
-            gl->glUniform3f(gl->glGetUniformLocation(progGenericImage_, "g_Color"), img.def.color.x, img.def.color.y, img.def.color.z);
+            gl->glUniformMatrix4fv(genLocMvp_, 1, GL_FALSE, objMat);
+            float u0, v0, uS, vS;
+            evalSpritesheetUv(img.baseTex, img.scriptTexFrame, elapsedTime_, u0, v0, uS, vS);
+            gl->glUniform4f(genLocUvRect_, u0, v0, uS, vS);
+            gl->glUniform1f(genLocAlpha_, img.def.alpha);
+            gl->glUniform3f(genLocColor_, img.def.color.x, img.def.color.y, img.def.color.z);
             gl->glActiveTexture(GL_TEXTURE0);
             gl->glBindTexture(GL_TEXTURE_2D, img.baseTex.id);
-            gl->glUniform1i(gl->glGetUniformLocation(progGenericImage_, "g_Texture0"), 0);
+            gl->glUniform1i(genLocTex0_, 0);
             gl->glBindVertexArray(img.baseTex.isVideo ? quadFlippedVao_ : quadVao_);
             gl->glDrawArrays(GL_TRIANGLES, 0, 6);
             continue;
@@ -1058,13 +1216,13 @@ void SceneRenderer::render(
             float idMat[16];
             makeIdentityRowMat(idMat);
             gl->glUseProgram(progGenericImage_);
-            gl->glUniformMatrix4fv(gl->glGetUniformLocation(progGenericImage_, "g_ModelViewProjectionMatrix"), 1, GL_FALSE, idMat);
-            gl->glUniform4f(gl->glGetUniformLocation(progGenericImage_, "g_UvRect"), 0.0f, 0.0f, 1.0f, 1.0f);
-            gl->glUniform1f(gl->glGetUniformLocation(progGenericImage_, "g_Alpha"), 1.0f);
-            gl->glUniform3f(gl->glGetUniformLocation(progGenericImage_, "g_Color"), 1.0f, 1.0f, 1.0f);
+            gl->glUniformMatrix4fv(genLocMvp_, 1, GL_FALSE, idMat);
+            gl->glUniform4f(genLocUvRect_, 0.0f, 0.0f, 1.0f, 1.0f);
+            gl->glUniform1f(genLocAlpha_, 1.0f);
+            gl->glUniform3f(genLocColor_, 1.0f, 1.0f, 1.0f);
             gl->glActiveTexture(GL_TEXTURE0);
             gl->glBindTexture(GL_TEXTURE_2D, sceneFbo_.tex);
-            gl->glUniform1i(gl->glGetUniformLocation(progGenericImage_, "g_Texture0"), 0);
+            gl->glUniform1i(genLocTex0_, 0);
             gl->glBindVertexArray(quadVao_);
             gl->glDrawArrays(GL_TRIANGLES, 0, 6);
         } else if (img.def.isComposeLayer) {
@@ -1080,49 +1238,43 @@ void SceneRenderer::render(
             pMat[10] = 1.0f / 10000.0f;
             pMat[15] = 1.0f;
 
-            std::vector<std::array<float, 16>> skinMats;
-            evaluateMdlSkinning(img.puppetModel, img.def.animationLayers, elapsedTime_, skinMats);
+            evaluateMdlSkinning(img.puppetModel, img.def.animationLayers, elapsedTime_, skinMats_);
 
             gl->glUseProgram(progPuppet_);
-            gl->glUniformMatrix4fv(gl->glGetUniformLocation(progPuppet_, "g_ModelViewProjectionMatrix"), 1, GL_FALSE, pMat);
-            int nb = (int)std::min<size_t>(skinMats.size(), 128);
-            gl->glUniform1i(gl->glGetUniformLocation(progPuppet_, "g_NumBones"), nb);
+            gl->glUniformMatrix4fv(pupLocMvp_, 1, GL_FALSE, pMat);
+            int nb = (int)std::min<size_t>(skinMats_.size(), 128);
+            gl->glUniform1i(pupLocNumBones_, nb);
             if (nb > 0) {
-                gl->glUniformMatrix4fv(gl->glGetUniformLocation(progPuppet_, "g_Bones"), nb, GL_FALSE, skinMats[0].data());
+                gl->glUniformMatrix4fv(pupLocBones_, nb, GL_FALSE, skinMats_[0].data());
             }
-            gl->glUniform1f(gl->glGetUniformLocation(progPuppet_, "g_Alpha"), 1.0f);
-            gl->glUniform3f(gl->glGetUniformLocation(progPuppet_, "g_Color"), 1.0f, 1.0f, 1.0f);
+            gl->glUniform1f(pupLocAlpha_, 1.0f);
+            gl->glUniform3f(pupLocColor_, 1.0f, 1.0f, 1.0f);
             gl->glActiveTexture(GL_TEXTURE0);
             gl->glBindTexture(GL_TEXTURE_2D, img.baseTex.id);
-            gl->glUniform1i(gl->glGetUniformLocation(progPuppet_, "g_Texture0"), 0);
+            gl->glUniform1i(pupLocTex0_, 0);
 
             gl->glBindVertexArray(img.puppetVao);
             gl->glDrawElements(GL_TRIANGLES, (GLsizei)img.puppetModel.indices.size(), GL_UNSIGNED_INT, nullptr);
         } else {
-            gl->glDisable(GL_BLEND);
-            float idMat[16];
-            makeIdentityRowMat(idMat);
-            gl->glUseProgram(progGenericImage_);
-            gl->glUniformMatrix4fv(gl->glGetUniformLocation(progGenericImage_, "g_ModelViewProjectionMatrix"), 1, GL_FALSE, idMat);
+            if (img.def.alpha > 0.001f) {
+                gl->glDisable(GL_BLEND);
+                float idMat[16];
+                makeIdentityRowMat(idMat);
+                gl->glUseProgram(progGenericImage_);
+                gl->glUniformMatrix4fv(genLocMvp_, 1, GL_FALSE, idMat);
 
-            float u0 = 0.0f, v0 = 0.0f, uS = 1.0f, vS = 1.0f;
-            if (!img.baseTex.frames.empty() && img.baseTex.totalDuration > 0.0f) {
-                double t = std::fmod(elapsedTime_, (double)img.baseTex.totalDuration);
-                size_t fi = (size_t)(t / img.baseTex.frames[0].duration) % img.baseTex.frames.size();
-                u0 = img.baseTex.frames[fi].u0;
-                v0 = img.baseTex.frames[fi].v0;
-                uS = img.baseTex.frames[fi].uScale;
-                vS = img.baseTex.frames[fi].vScale;
+                float u0, v0, uS, vS;
+                evalSpritesheetUv(img.baseTex, img.scriptTexFrame, elapsedTime_, u0, v0, uS, vS);
+                gl->glUniform4f(genLocUvRect_, u0, v0, uS, vS);
+                gl->glUniform1f(genLocAlpha_, img.def.alpha);
+                gl->glUniform3f(genLocColor_, img.def.color.x, img.def.color.y, img.def.color.z);
+                gl->glActiveTexture(GL_TEXTURE0);
+                gl->glBindTexture(GL_TEXTURE_2D, img.baseTex.id);
+                gl->glUniform1i(genLocTex0_, 0);
+                // Videos are uploaded top-down (use flipped quad), static images are already flipped bottom-up (use normal quad)
+                gl->glBindVertexArray(img.baseTex.isVideo ? quadFlippedVao_ : quadVao_);
+                gl->glDrawArrays(GL_TRIANGLES, 0, 6);
             }
-            gl->glUniform4f(gl->glGetUniformLocation(progGenericImage_, "g_UvRect"), u0, v0, uS, vS);
-            gl->glUniform1f(gl->glGetUniformLocation(progGenericImage_, "g_Alpha"), 1.0f);
-            gl->glUniform3f(gl->glGetUniformLocation(progGenericImage_, "g_Color"), 1.0f, 1.0f, 1.0f);
-            gl->glActiveTexture(GL_TEXTURE0);
-            gl->glBindTexture(GL_TEXTURE_2D, img.baseTex.id);
-            gl->glUniform1i(gl->glGetUniformLocation(progGenericImage_, "g_Texture0"), 0);
-            // Videos are uploaded top-down (use flipped quad), static images are already flipped bottom-up (use normal quad)
-            gl->glBindVertexArray(img.baseTex.isVideo ? quadFlippedVao_ : quadVao_);
-            gl->glDrawArrays(GL_TRIANGLES, 0, 6);
         }
 
         if (!img.fboDefs.empty() && (img.customFboBaseW != fboWidth_ || img.customFboBaseH != fboHeight_)) {
@@ -1191,13 +1343,17 @@ void SceneRenderer::render(
             }
         }
         gl->glUseProgram(progGenericImage_);
-        gl->glUniformMatrix4fv(gl->glGetUniformLocation(progGenericImage_, "g_ModelViewProjectionMatrix"), 1, GL_FALSE, objMat);
-        gl->glUniform4f(gl->glGetUniformLocation(progGenericImage_, "g_UvRect"), 0.0f, 0.0f, 1.0f, 1.0f);
-        gl->glUniform1f(gl->glGetUniformLocation(progGenericImage_, "g_Alpha"), img.def.alpha);
-        gl->glUniform3f(gl->glGetUniformLocation(progGenericImage_, "g_Color"), img.def.color.x, img.def.color.y, img.def.color.z);
+        gl->glUniformMatrix4fv(genLocMvp_, 1, GL_FALSE, objMat);
+        gl->glUniform4f(genLocUvRect_, 0.0f, 0.0f, 1.0f, 1.0f);
+        bool prebakedColorAlpha = !img.def.isFullscreenLayer && !img.def.isComposeLayer && !img.hasPuppet;
+        gl->glUniform1f(genLocAlpha_, prebakedColorAlpha ? 1.0f : img.def.alpha);
+        gl->glUniform3f(genLocColor_,
+                        prebakedColorAlpha ? 1.0f : img.def.color.x,
+                        prebakedColorAlpha ? 1.0f : img.def.color.y,
+                        prebakedColorAlpha ? 1.0f : img.def.color.z);
         gl->glActiveTexture(GL_TEXTURE0);
         gl->glBindTexture(GL_TEXTURE_2D, pingPong_[srcIdx].tex);
-        gl->glUniform1i(gl->glGetUniformLocation(progGenericImage_, "g_Texture0"), 0);
+        gl->glUniform1i(genLocTex0_, 0);
         gl->glBindVertexArray(quadVao_);
         gl->glDrawArrays(GL_TRIANGLES, 0, 6);
     }
@@ -1213,23 +1369,23 @@ void SceneRenderer::render(
         gl->glUseProgram(progBloomExtract_);
         gl->glActiveTexture(GL_TEXTURE0);
         gl->glBindTexture(GL_TEXTURE_2D, sceneFbo_.tex);
-        gl->glUniform1i(gl->glGetUniformLocation(progBloomExtract_, "g_Texture0"), 0);
-        gl->glUniform1f(gl->glGetUniformLocation(progBloomExtract_, "g_Threshold"), scene_.general.bloomThreshold);
+        gl->glUniform1i(blmExLocTex0_, 0);
+        gl->glUniform1f(blmExLocThresh_, scene_.general.bloomThreshold);
         gl->glBindVertexArray(quadVao_);
         gl->glDrawArrays(GL_TRIANGLES, 0, 6);
 
         // Separable blur (2 iterations)
         gl->glUseProgram(progBloomBlur_);
-        gl->glUniform1i(gl->glGetUniformLocation(progBloomBlur_, "g_Texture0"), 0);
+        gl->glUniform1i(blmBlLocTex0_, 0);
         for (int iter = 0; iter < 2; ++iter) {
             gl->glBindFramebuffer(GL_FRAMEBUFFER, bloomFbo_[1].fbo);
             gl->glBindTexture(GL_TEXTURE_2D, bloomFbo_[0].tex);
-            gl->glUniform2f(gl->glGetUniformLocation(progBloomBlur_, "g_Direction"), 1.0f / bloomFbo_[0].width, 0.0f);
+            gl->glUniform2f(blmBlLocDir_, 1.0f / bloomFbo_[0].width, 0.0f);
             gl->glDrawArrays(GL_TRIANGLES, 0, 6);
 
             gl->glBindFramebuffer(GL_FRAMEBUFFER, bloomFbo_[0].fbo);
             gl->glBindTexture(GL_TEXTURE_2D, bloomFbo_[1].tex);
-            gl->glUniform2f(gl->glGetUniformLocation(progBloomBlur_, "g_Direction"), 0.0f, 1.0f / bloomFbo_[0].height);
+            gl->glUniform2f(blmBlLocDir_, 0.0f, 1.0f / bloomFbo_[0].height);
             gl->glDrawArrays(GL_TRIANGLES, 0, 6);
         }
         bloomTex = bloomFbo_[0].tex;
@@ -1267,15 +1423,15 @@ void SceneRenderer::render(
     gl->glUseProgram(progBloomCombine_);
     gl->glActiveTexture(GL_TEXTURE0);
     gl->glBindTexture(GL_TEXTURE_2D, sceneFbo_.tex);
-    gl->glUniform1i(gl->glGetUniformLocation(progBloomCombine_, "g_SceneTex"), 0);
+    gl->glUniform1i(blmCbLocScene_, 0);
     gl->glActiveTexture(GL_TEXTURE1);
     gl->glBindTexture(GL_TEXTURE_2D, bloomTex);
-    gl->glUniform1i(gl->glGetUniformLocation(progBloomCombine_, "g_BloomTex"), 1);
-    gl->glUniform1f(gl->glGetUniformLocation(progBloomCombine_, "g_Strength"), bloomStr);
-    gl->glUniform3f(gl->glGetUniformLocation(progBloomCombine_, "g_Tint"),
+    gl->glUniform1i(blmCbLocBloom_, 1);
+    gl->glUniform1f(blmCbLocStrength_, bloomStr);
+    gl->glUniform3f(blmCbLocTint_,
                     scene_.general.bloomTint.x, scene_.general.bloomTint.y, scene_.general.bloomTint.z);
-    gl->glUniform2f(gl->glGetUniformLocation(progBloomCombine_, "g_UvScale"), uvScaleX, uvScaleY);
-    gl->glUniform2f(gl->glGetUniformLocation(progBloomCombine_, "g_UvOffset"), uvOffX, uvOffY);
+    gl->glUniform2f(blmCbLocUvScale_, uvScaleX, uvScaleY);
+    gl->glUniform2f(blmCbLocUvOffset_, uvOffX, uvOffY);
 
     gl->glBindVertexArray(quadVao_);
     gl->glDrawArrays(GL_TRIANGLES, 0, 6);
@@ -1307,6 +1463,11 @@ void SceneRenderer::shutdown(QOpenGLFunctions_3_3_Core* gl) {
         if (rt.texId) gl->glDeleteTextures(1, &rt.texId);
     }
     texts_.clear();
+    for (int fid : loadedFontIds_) {
+        QFontDatabase::removeApplicationFont(fid);
+    }
+    loadedFontIds_.clear();
+    loadedFontFamilies_.clear();
     if (progGenericImage_) gl->glDeleteProgram(progGenericImage_);
     if (progPuppet_) gl->glDeleteProgram(progPuppet_);
     if (progParticle_) gl->glDeleteProgram(progParticle_);

@@ -1,6 +1,7 @@
 #include "audio_fft.hpp"
 #include "renderer.hpp"
 #include "scene.hpp"
+#include "shm_frame.hpp"
 
 #ifdef WE_HAVE_LAYERSHELLQT
 #include <LayerShellQt/Window>
@@ -34,7 +35,9 @@
 
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
@@ -44,10 +47,18 @@ namespace {
 std::atomic<bool> gStopRequested{false};
 void handleSignal(int) { gStopRequested.store(true); }
 
-bool writeBmpAtomic(const fs::path& dir, int w, int h, const uint8_t* bgrBottomUp) {
+bool writeBmpFromRgbaAtomic(const fs::path& dir, int w, int h, const uint8_t* rgbaBottomUp, std::vector<uint8_t>& scratchBgr) {
     uint32_t rowBytes = (uint32_t)w * 3u;
     uint32_t imgBytes = rowBytes * (uint32_t)h;
     uint32_t fileBytes = 54u + imgBytes;
+    scratchBgr.resize(imgBytes);
+    const size_t pxCount = (size_t)w * (size_t)h;
+    uint8_t* dst = scratchBgr.data();
+    for (size_t i = 0; i < pxCount; ++i) {
+        dst[i * 3 + 0] = rgbaBottomUp[i * 4 + 2];
+        dst[i * 3 + 1] = rgbaBottomUp[i * 4 + 1];
+        dst[i * 3 + 2] = rgbaBottomUp[i * 4 + 0];
+    }
 
     uint8_t hdr[54] = {};
     hdr[0] = 'B'; hdr[1] = 'M';
@@ -69,7 +80,36 @@ bool writeBmpAtomic(const fs::path& dir, int w, int h, const uint8_t* bgrBottomU
     std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
     if (!ofs) return false;
     ofs.write(reinterpret_cast<const char*>(hdr), 54);
-    ofs.write(reinterpret_cast<const char*>(bgrBottomUp), imgBytes);
+    ofs.write(reinterpret_cast<const char*>(dst), imgBytes);
+    ofs.close();
+    if (!ofs) return false;
+
+    std::error_code ec;
+    fs::rename(tmpPath, dstPath, ec);
+    return !ec;
+}
+
+bool writePpmFromRgbaAtomic(const fs::path& dir, int w, int h, const uint8_t* rgbaBottomUp, std::vector<uint8_t>& scratchRgb) {
+    const size_t rowRgb = (size_t)w * 3u;
+    const size_t imgBytes = rowRgb * (size_t)h;
+    scratchRgb.resize(imgBytes);
+    for (int y = 0; y < h; ++y) {
+        const uint8_t* srcRow = rgbaBottomUp + (size_t)(h - 1 - y) * (size_t)w * 4u;
+        uint8_t* dstRow = scratchRgb.data() + (size_t)y * rowRgb;
+        for (int x = 0; x < w; ++x) {
+            dstRow[x * 3 + 0] = srcRow[x * 4 + 0];
+            dstRow[x * 3 + 1] = srcRow[x * 4 + 1];
+            dstRow[x * 3 + 2] = srcRow[x * 4 + 2];
+        }
+    }
+
+    std::string hdr = "P6\n" + std::to_string(w) + " " + std::to_string(h) + "\n255\n";
+    fs::path tmpPath = dir / "frame.tmp.ppm";
+    fs::path dstPath = dir / "frame.ppm";
+    std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
+    if (!ofs) return false;
+    ofs.write(hdr.data(), (std::streamsize)hdr.size());
+    ofs.write(reinterpret_cast<const char*>(scratchRgb.data()), (std::streamsize)imgBytes);
     ofs.close();
     if (!ofs) return false;
 
@@ -151,6 +191,7 @@ private:
 int runOffscreenMode(
     const we::SceneData& scene,
     const std::string& shmDir,
+    const std::string& offscreenFormat,
     int width,
     int height,
     int targetFps,
@@ -160,7 +201,7 @@ int runOffscreenMode(
     std::signal(SIGTERM, handleSignal);
     std::signal(SIGINT, handleSignal);
 
-    // Ensure width is a multiple of 4 so BMP rows need zero padding
+    // Ensure width is a multiple of 4 so row strides stay 4-byte aligned
     width = std::max(64, (width + 3) & ~3);
     height = std::max(64, height);
     targetFps = std::clamp(targetFps, 1, 144);
@@ -169,12 +210,53 @@ int runOffscreenMode(
     std::error_code ec;
     fs::create_directories(outDir, ec);
 
+    const std::string shmName = we::shmNameFromDir(outDir.string());
+    const std::string shmDevPath = "/dev/shm" + shmName;
+    const uint64_t slotBytes = we::align64((uint64_t)width * (uint64_t)height * 4ull);
+    const uint64_t totalShmBytes = sizeof(we::WeShmHeader) + slotBytes * we::kWeShmSlotCount;
+    ::shm_unlink(shmName.c_str());
+    int shmFd = ::shm_open(shmName.c_str(), O_CREAT | O_RDWR | O_EXCL, 0600);
+    void* shmBase = MAP_FAILED;
+    we::WeShmHeader* shmHdr = nullptr;
+    ino_t shmIno = 0;
+    if (shmFd >= 0) {
+        struct stat st{};
+        if (::fstat(shmFd, &st) == 0) shmIno = st.st_ino;
+        if (::ftruncate(shmFd, (off_t)totalShmBytes) == 0) {
+            shmBase = ::mmap(nullptr, totalShmBytes, PROT_READ | PROT_WRITE, MAP_SHARED, shmFd, 0);
+            if (shmBase != MAP_FAILED) {
+                shmHdr = new (shmBase) we::WeShmHeader();
+                shmHdr->width = (uint32_t)width;
+                shmHdr->height = (uint32_t)height;
+                shmHdr->stride = (uint32_t)width * 4u;
+                shmHdr->ownerPid = (uint32_t)::getpid();
+                shmHdr->slotBytes = slotBytes;
+                std::atomic_thread_fence(std::memory_order_release);
+                shmHdr->magic.store(we::kWeShmMagic, std::memory_order_release);
+            }
+        }
+    }
+
+    auto cleanupShm = [&]() {
+        if (shmHdr) shmHdr->magic.store(0, std::memory_order_release);
+        if (shmBase != MAP_FAILED) { ::munmap(shmBase, totalShmBytes); shmBase = MAP_FAILED; }
+        if (shmFd >= 0) {
+            ::close(shmFd);
+            shmFd = -1;
+            struct stat curSt{};
+            if (shmIno != 0 && ::stat(shmDevPath.c_str(), &curSt) == 0 && curSt.st_ino == shmIno) {
+                ::shm_unlink(shmName.c_str());
+            }
+        }
+    };
+
     QSurfaceFormat fmt = QSurfaceFormat::defaultFormat();
     QOffscreenSurface surface;
     surface.setFormat(fmt);
     surface.create();
     if (!surface.isValid()) {
         std::cerr << "[Offscreen] Failed to create QOffscreenSurface\n";
+        cleanupShm();
         return 1;
     }
 
@@ -182,16 +264,19 @@ int runOffscreenMode(
     ctx.setFormat(fmt);
     if (!ctx.create() || !ctx.makeCurrent(&surface)) {
         std::cerr << "[Offscreen] Failed to create OpenGL context\n";
+        cleanupShm();
         return 1;
     }
 
     QOpenGLFunctions_3_3_Core gl;
     if (!gl.initializeOpenGLFunctions()) {
         std::cerr << "[Offscreen] Failed to initialize OpenGL 3.3 functions\n";
+        cleanupShm();
         return 1;
     }
     std::cout << "[Offscreen] " << gl.glGetString(GL_RENDERER)
-              << " | " << width << "x" << height << " @ " << targetFps << "fps -> " << outDir << "\n";
+              << " | " << width << "x" << height << " @ " << targetFps << "fps -> " << outDir
+              << (shmHdr ? (" (shm " + shmName + ")") : "") << "\n";
 
     we::SceneRenderer renderer;
     renderer.init(&gl, scene);
@@ -206,6 +291,15 @@ int runOffscreenMode(
     gl.glGenFramebuffers(1, &outFbo);
     gl.glBindFramebuffer(GL_FRAMEBUFFER, outFbo);
     gl.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, outTex, 0);
+
+    const size_t frameRgbaBytes = (size_t)width * (size_t)height * 4u;
+    GLuint pbos[2] = {0, 0};
+    gl.glGenBuffers(2, pbos);
+    for (int i = 0; i < 2; ++i) {
+        gl.glBindBuffer(GL_PIXEL_PACK_BUFFER, pbos[i]);
+        gl.glBufferData(GL_PIXEL_PACK_BUFFER, (GLsizeiptr)frameRgbaBytes, nullptr, GL_STREAM_READ);
+    }
+    gl.glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
 
     we::AudioCapture audio;
     if (enableAudio) audio.start();
@@ -223,12 +317,43 @@ int runOffscreenMode(
     float pointerY = 0.5f;
     bool pointerDown = false;
 
-    std::vector<uint8_t> bgrBuf((size_t)width * (size_t)height * 3u);
+    std::vector<uint8_t> rgbaSyncBuf(frameRgbaBytes);
+    std::vector<uint8_t> fallbackScratch;
     QElapsedTimer timer;
     timer.start();
     qint64 lastNs = timer.nsecsElapsed();
     const double frameDurSec = 1.0 / (double)targetFps;
 
+    auto publishFramePixels = [&](const uint8_t* rgbaBottomUp) {
+        bool shmConsumerAlive = false;
+        if (shmHdr) {
+            uint64_t hb = shmHdr->consumerHeartbeatMs.load(std::memory_order_relaxed);
+            shmConsumerAlive = (hb != 0 && (we::shmMonotonicMs() - hb) <= 3000u);
+            uint32_t pub = shmHdr->publishedSlot.load(std::memory_order_relaxed);
+            uint32_t rdg = shmHdr->readingSlot.load(std::memory_order_acquire);
+            uint32_t nextSlot = 0;
+            for (uint32_t s = 0; s < we::kWeShmSlotCount; ++s) {
+                if (s != pub && s != rdg) {
+                    nextSlot = s;
+                    break;
+                }
+            }
+            uint8_t* dst = reinterpret_cast<uint8_t*>(shmBase) + sizeof(we::WeShmHeader) + (uint64_t)nextSlot * slotBytes;
+            std::memcpy(dst, rgbaBottomUp, frameRgbaBytes);
+            shmHdr->publishedSlot.store(nextSlot, std::memory_order_release);
+            shmHdr->writeSeq.fetch_add(1, std::memory_order_release);
+        }
+        if (!shmConsumerAlive) {
+            if (offscreenFormat == "ppm") {
+                writePpmFromRgbaAtomic(outDir, width, height, rgbaBottomUp, fallbackScratch);
+            } else {
+                writeBmpFromRgbaAtomic(outDir, width, height, rgbaBottomUp, fallbackScratch);
+            }
+        }
+    };
+
+    uint64_t frameIdx = 0;
+    bool pboPrimed = false;
     while (!gStopRequested.load()) {
         qint64 frameStartNs = timer.nsecsElapsed();
         double dt = (frameStartNs - lastNs) * 1e-9;
@@ -242,8 +367,27 @@ int runOffscreenMode(
 
         gl.glBindFramebuffer(GL_FRAMEBUFFER, outFbo);
         gl.glPixelStorei(GL_PACK_ALIGNMENT, 4);
-        gl.glReadPixels(0, 0, width, height, GL_BGR, GL_UNSIGNED_BYTE, bgrBuf.data());
-        writeBmpAtomic(outDir, width, height, bgrBuf.data());
+        if (frameIdx == 0 || pbos[0] == 0) {
+            gl.glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+            gl.glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, rgbaSyncBuf.data());
+            publishFramePixels(rgbaSyncBuf.data());
+        } else {
+            int cur = (int)(frameIdx & 1u);
+            int prev = cur ^ 1;
+            gl.glBindBuffer(GL_PIXEL_PACK_BUFFER, pbos[cur]);
+            gl.glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            if (pboPrimed) {
+                gl.glBindBuffer(GL_PIXEL_PACK_BUFFER, pbos[prev]);
+                const void* mapped = gl.glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, (GLsizeiptr)frameRgbaBytes, GL_MAP_READ_BIT);
+                if (mapped) {
+                    publishFramePixels(static_cast<const uint8_t*>(mapped));
+                    gl.glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+                }
+            }
+            gl.glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+            pboPrimed = true;
+        }
+        ++frameIdx;
 
         double spentSec = (timer.nsecsElapsed() - frameStartNs) * 1e-9;
         double sleepSec = frameDurSec - spentSec;
@@ -253,11 +397,14 @@ int runOffscreenMode(
     }
 
     audio.stop();
+    gl.glDeleteBuffers(2, pbos);
     gl.glDeleteFramebuffers(1, &outFbo);
     gl.glDeleteTextures(1, &outTex);
     renderer.shutdown(&gl);
     ctx.doneCurrent();
     surface.destroy();
+
+    cleanupShm();
     return 0;
 }
 
@@ -456,7 +603,8 @@ void printUsage(const char* argv0) {
     std::cout << "Usage: " << argv0 << " <scene_dir_or_pkg> [options]\n"
               << "Options:\n"
               << "  --desktop            Run as standalone Wayland desktop background (LayerShellQt)\n"
-              << "  --offscreen <dir>    Render headless into <dir>/frame.bmp for KDE WallpaperItem\n"
+              << "  --offscreen <dir>    Render headless into SHM + <dir>/frame.<bmp|ppm> for KDE WallpaperItem\n"
+              << "  --offscreen-format <bmp|ppm>  Fallback disk format when SHM QML plugin is absent (default: bmp)\n"
               << "  --mouse-port <port>  Listen on 127.0.0.1:<port> for pointer events in --offscreen mode\n"
               << "  --width <W>          Offscreen render width (default: 1920)\n"
               << "  --height <H>         Offscreen render height (default: 1080)\n"
@@ -491,6 +639,7 @@ int main(int argc, char* argv[]) {
     std::string inputArg;
     bool desktopMode = false;
     std::string offscreenDir;
+    std::string offscreenFormat = "bmp";
     int offWidth = 1920;
     int offHeight = 1080;
     int mousePort = 0;
@@ -510,6 +659,8 @@ int main(int argc, char* argv[]) {
             desktopMode = true;
         } else if (a == "--offscreen" && i + 1 < argc) {
             offscreenDir = expandHome(argv[++i]);
+        } else if (a == "--offscreen-format" && i + 1 < argc) {
+            offscreenFormat = argv[++i];
         } else if (a == "--mouse-port" && i + 1 < argc) {
             mousePort = std::atoi(argv[++i]);
         } else if (a == "--width" && i + 1 < argc) {
@@ -575,7 +726,7 @@ int main(int argc, char* argv[]) {
               << ", " << scene.images.size() << " image(s), " << scene.particles.size() << " particle system(s))\n";
 
     if (!offscreenDir.empty()) {
-        return runOffscreenMode(scene, offscreenDir, offWidth, offHeight, fps, enableAudio, mousePort);
+        return runOffscreenMode(scene, offscreenDir, offscreenFormat, offWidth, offHeight, fps, enableAudio, mousePort);
     }
 
     WallpaperWindow win(scene, fps, enableAudio, screenshotPath);

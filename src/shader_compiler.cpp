@@ -1,6 +1,7 @@
 #include "shader_compiler.hpp"
 #include "shader_headers.hpp"
 
+#include <algorithm>
 #include <fstream>
 #include <iostream>
 #include <regex>
@@ -319,7 +320,9 @@ std::vector<float> parseWeFloatValues(const nlohmann::json& val) {
     } else if (val.is_boolean()) {
         res.push_back(val.get<bool>() ? 1.0f : 0.0f);
     } else if (val.is_string()) {
-        std::istringstream iss(val.get<std::string>());
+        std::string s = val.get<std::string>();
+        std::replace(s.begin(), s.end(), ',', ' ');
+        std::istringstream iss(s);
         float f = 0.0f;
         while (iss >> f) {
             res.push_back(f);

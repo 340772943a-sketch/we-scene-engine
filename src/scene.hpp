@@ -143,6 +143,7 @@ struct TextObjectDef {
     Vec3 color{1, 1, 1};
     float pointSize = 48.0f;
     std::string text;
+    std::string fontFile;
     std::string clockMode; // "", "hm", "hms", "date", "weekday", "weekday_zh", "datetime"
     std::string hAlign = "center";
     std::string vAlign = "center";

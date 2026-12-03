@@ -504,4 +504,73 @@ void main() {
 }
 )GLSL";
 
+inline constexpr const char* kVideoNv12Frag = R"GLSL(
+#version 330 core
+in vec2 v_TexCoord;
+uniform sampler2D g_TexY;
+uniform sampler2D g_TexUV;
+uniform int g_FullRange;
+uniform int g_Bt709;
+out vec4 FragColor;
+void main() {
+    float y = texture(g_TexY, v_TexCoord).r;
+    vec2 uv = texture(g_TexUV, v_TexCoord).rg - vec2(0.5);
+    if (g_FullRange == 0) {
+        y = (y - 16.0 / 255.0) * (255.0 / 219.0);
+        uv *= (255.0 / 224.0);
+    }
+    vec3 rgb;
+    if (g_Bt709 != 0) {
+        rgb = vec3(
+            y + 1.5748 * uv.y,
+            y - 0.187324 * uv.x - 0.468124 * uv.y,
+            y + 1.8556 * uv.x
+        );
+    } else {
+        rgb = vec3(
+            y + 1.402 * uv.y,
+            y - 0.344136 * uv.x - 0.714136 * uv.y,
+            y + 1.772 * uv.x
+        );
+    }
+    FragColor = vec4(clamp(rgb, 0.0, 1.0), 1.0);
+}
+)GLSL";
+
+inline constexpr const char* kVideoYuv420Frag = R"GLSL(
+#version 330 core
+in vec2 v_TexCoord;
+uniform sampler2D g_TexY;
+uniform sampler2D g_TexU;
+uniform sampler2D g_TexV;
+uniform int g_FullRange;
+uniform int g_Bt709;
+out vec4 FragColor;
+void main() {
+    float y = texture(g_TexY, v_TexCoord).r;
+    float u = texture(g_TexU, v_TexCoord).r - 0.5;
+    float v = texture(g_TexV, v_TexCoord).r - 0.5;
+    if (g_FullRange == 0) {
+        y = (y - 16.0 / 255.0) * (255.0 / 219.0);
+        u *= (255.0 / 224.0);
+        v *= (255.0 / 224.0);
+    }
+    vec3 rgb;
+    if (g_Bt709 != 0) {
+        rgb = vec3(
+            y + 1.5748 * v,
+            y - 0.187324 * u - 0.468124 * v,
+            y + 1.8556 * u
+        );
+    } else {
+        rgb = vec3(
+            y + 1.402 * v,
+            y - 0.344136 * u - 0.714136 * v,
+            y + 1.772 * u
+        );
+    }
+    FragColor = vec4(clamp(rgb, 0.0, 1.0), 1.0);
+}
+)GLSL";
+
 } // namespace we::shaders

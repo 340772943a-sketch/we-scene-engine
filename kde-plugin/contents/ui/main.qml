@@ -13,7 +13,13 @@ WallpaperItem {
 
     readonly property string screenName: (typeof Screen !== "undefined" && Screen.name) ? Screen.name : "default"
     readonly property string safeScreen: screenName.replace(/[^A-Za-z0-9_-]/g, "_")
-    readonly property string shmFrameUrl: "file:///dev/shm/we-scene-" + safeScreen + "/frame.bmp"
+    readonly property string shmDirPath: "/dev/shm/we-scene-" + safeScreen
+    property string offscreenFormat: "ppm"
+    property int ppmErrorCount: 0
+    readonly property string shmFrameUrl: "file://" + shmDirPath + "/frame." + offscreenFormat
+    property var shmView: null
+    property bool usingShm: false
+    property bool fallbackArmed: false
     readonly property int mousePort: {
         var h = 0;
         for (var i = 0; i < safeScreen.length; ++i) {
@@ -72,8 +78,14 @@ WallpaperItem {
         asynchronous: true
         z: 0
         onStatusChanged: {
-            if (status === Image.Error && source.toString().endsWith(".jpg")) {
-                source = "file://" + (root.configuration.WallpaperPath || "") + "/preview.png";
+            if (status === Image.Error) {
+                var cur = source.toString();
+                var wp = root.configuration.WallpaperPath || "";
+                if (cur.endsWith(".jpg")) {
+                    source = "file://" + wp + "/preview.png";
+                } else if (cur.endsWith(".png")) {
+                    source = "file://" + wp + "/preview.gif";
+                }
             }
         }
     }
@@ -84,6 +96,7 @@ WallpaperItem {
         id: bufA
         anchors.fill: parent
         fillMode: Image.PreserveAspectCrop
+        visible: !root.usingShm
         cache: false
         asynchronous: true
         z: root.frontIsA ? 2 : 1
@@ -91,7 +104,12 @@ WallpaperItem {
             if (!root.frontIsA && status === Image.Ready) {
                 root.frontIsA = true;
                 root.loadingBack = false;
+                root.ppmErrorCount = 0;
             } else if (!root.frontIsA && status === Image.Error) {
+                if (root.offscreenFormat === "ppm") {
+                    root.ppmErrorCount += 1;
+                    if (root.ppmErrorCount > 120) root.offscreenFormat = "bmp";
+                }
                 root.loadingBack = false;
             }
         }
@@ -101,6 +119,7 @@ WallpaperItem {
         id: bufB
         anchors.fill: parent
         fillMode: Image.PreserveAspectCrop
+        visible: !root.usingShm
         cache: false
         asynchronous: true
         z: root.frontIsA ? 1 : 2
@@ -108,7 +127,12 @@ WallpaperItem {
             if (root.frontIsA && status === Image.Ready) {
                 root.frontIsA = false;
                 root.loadingBack = false;
+                root.ppmErrorCount = 0;
             } else if (root.frontIsA && status === Image.Error) {
+                if (root.offscreenFormat === "ppm") {
+                    root.ppmErrorCount += 1;
+                    if (root.ppmErrorCount > 120) root.offscreenFormat = "bmp";
+                }
                 root.loadingBack = false;
             }
         }
@@ -165,7 +189,7 @@ WallpaperItem {
         id: frameTimer
         interval: Math.max(16, Math.round(1000 / Math.max(1, root.configuration.Fps || 30)))
         repeat: true
-        running: true
+        running: root.visible && !root.usingShm && (root.shmView === null || root.fallbackArmed)
         onTriggered: {
             if (root.loadingBack) return;
             root.loadingBack = true;
@@ -176,6 +200,21 @@ WallpaperItem {
             } else {
                 bufA.source = url;
             }
+        }
+    }
+
+    Timer {
+        id: fallbackGraceTimer
+        interval: 4000
+        repeat: false
+        onTriggered: root.fallbackArmed = true
+    }
+
+    Connections {
+        target: root.shmView
+        enabled: root.shmView !== null
+        function onActiveChanged() {
+            root.usingShm = Boolean(root.shmView && root.shmView.active);
         }
     }
 
@@ -205,8 +244,11 @@ WallpaperItem {
         var audio = root.configuration.EnableAudio ? "1" : "0";
         var props = root.configuration.PropsJson || "{}";
         var propsB64 = toAsciiJsonB64(props);
-        var w = Math.max(320, Math.min(1920, Math.round(root.width > 0 ? root.width : 1920)));
-        var h = Math.max(240, Math.min(1080, Math.round(root.height > 0 ? root.height : 1080)));
+        var dpr = (typeof Screen !== "undefined" && Screen.devicePixelRatio > 0) ? Screen.devicePixelRatio : 1.0;
+        var scrW = (typeof Screen !== "undefined" && Screen.width > 0) ? Screen.width : root.width;
+        var scrH = (typeof Screen !== "undefined" && Screen.height > 0) ? Screen.height : root.height;
+        var w = Math.max(320, Math.min(3840, Math.round((scrW > 0 ? scrW : 1920) * dpr)));
+        var h = Math.max(240, Math.min(2160, Math.round((scrH > 0 ? scrH : 1080) * dpr)));
         var cmd = "python3 " + shellQuote(helperScript)
             + " --start " + shellQuote(wp)
             + " " + fps
@@ -219,6 +261,28 @@ WallpaperItem {
         execSource.run(cmd);
     }
 
+    function initShmView() {
+        if (shmView) return;
+        try {
+            var qmlStr = 'import QtQuick; import com.we.sceneengine 1.0; '
+                + 'ShmFrameItem { anchors.fill: parent; z: 3; }';
+            var item = Qt.createQmlObject(qmlStr, root, "weShmView");
+            if (item) {
+                item.shmDir = Qt.binding(function() { return root.shmDirPath; });
+                item.fps = Qt.binding(function() { return Math.max(1, root.configuration.Fps || 30); });
+                item.running = Qt.binding(function() { return root.visible; });
+                shmView = item;
+                root.usingShm = Boolean(item.active);
+                fallbackGraceTimer.restart();
+            } else {
+                root.fallbackArmed = true;
+            }
+        } catch (e) {
+            shmView = null;
+            root.fallbackArmed = true;
+        }
+    }
+
     Connections {
         target: root.configuration
         function onValueChanged() {
@@ -227,10 +291,16 @@ WallpaperItem {
     }
 
     Component.onCompleted: {
+        initShmView();
         restartTimer.restart();
     }
 
     Component.onDestruction: {
+        if (shmView) {
+            shmView.running = false;
+            shmView.destroy();
+            shmView = null;
+        }
         pointerOverlay.parent = root;
         frameTimer.stop();
         execSource.run("python3 " + shellQuote(helperScript) + " --stop " + shellQuote(screenName));

@@ -1,5 +1,6 @@
 #include "scene.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <fstream>
 #include <iostream>
@@ -159,7 +160,9 @@ float parseWeFloat(const nlohmann::json& j, float defaultVal) {
 
 Vec2 parseWeVec2(const nlohmann::json& j, Vec2 defaultVal) {
     if (j.is_string()) {
-        std::istringstream iss(j.get<std::string>());
+        std::string s = j.get<std::string>();
+        std::replace(s.begin(), s.end(), ',', ' ');
+        std::istringstream iss(s);
         Vec2 v = defaultVal;
         iss >> v.x >> v.y;
         return v;
@@ -170,7 +173,9 @@ Vec2 parseWeVec2(const nlohmann::json& j, Vec2 defaultVal) {
 
 Vec3 parseWeVec3(const nlohmann::json& j, Vec3 defaultVal) {
     if (j.is_string()) {
-        std::istringstream iss(j.get<std::string>());
+        std::string s = j.get<std::string>();
+        std::replace(s.begin(), s.end(), ',', ' ');
+        std::istringstream iss(s);
         Vec3 v = defaultVal;
         iss >> v.x >> v.y >> v.z;
         return v;
@@ -601,6 +606,9 @@ bool loadScene(
             if (obj.contains("alpha")) t.alpha = evalUserFloat(obj["alpha"], userProps, 1.0f);
             if (obj.contains("color")) t.color = evalUserVec3(obj["color"], userProps, {1, 1, 1});
             if (obj.contains("pointsize")) t.pointSize = evalUserFloat(obj["pointsize"], userProps, 48.0f);
+            if (obj.contains("font") && obj["font"].is_string()) {
+                t.fontFile = obj["font"].get<std::string>();
+            }
             if (obj.contains("horizontalalign") && obj["horizontalalign"].is_string()) {
                 t.hAlign = obj["horizontalalign"].get<std::string>();
             }

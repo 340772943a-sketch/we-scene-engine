@@ -41,23 +41,50 @@ void fftRadix2(std::vector<std::complex<float>>& a) {
 }
 
 template <size_t N>
-void computeBands(const std::vector<float>& mag, std::array<float, N>& dst) {
-    const size_t half = mag.size();
+struct BandLut {
+    std::array<size_t, N> i0{};
+    std::array<size_t, N> i1{};
+
+    BandLut(size_t halfBins) {
+        for (size_t b = 0; b < N; ++b) {
+            float t0 = (float)b / (float)N;
+            float t1 = (float)(b + 1) / (float)N;
+            size_t start = std::min(halfBins - 1, (size_t)std::floor(std::pow((float)halfBins, t0)));
+            size_t end = std::min(halfBins, std::max(start + 1, (size_t)std::ceil(std::pow((float)halfBins, t1))));
+            i0[b] = start;
+            i1[b] = end;
+        }
+    }
+};
+
+template <size_t N>
+void computeBands(const std::vector<float>& mag, const BandLut<N>& lut, std::array<float, N>& dst) {
     for (size_t b = 0; b < N; ++b) {
-        // Log-spaced frequency bins (matches Wallpaper Engine bass-heavy band distribution)
-        float t0 = (float)b / (float)N;
-        float t1 = (float)(b + 1) / (float)N;
-        size_t i0 = std::min(half - 1, (size_t)std::floor(std::pow((float)half, t0)));
-        size_t i1 = std::min(half, std::max(i0 + 1, (size_t)std::ceil(std::pow((float)half, t1))));
+        size_t start = lut.i0[b];
+        size_t end = lut.i1[b];
         float sum = 0.0f;
-        for (size_t i = i0; i < i1; ++i) sum += mag[i];
-        float avg = sum / (float)(i1 - i0);
+        for (size_t i = start; i < end; ++i) sum += mag[i];
+        float avg = sum / (float)(end - start);
         // Perceptual sqrt gain so normal music volumes reliably cross shader audiobounds (0.3..1.0)
         float scaled = std::clamp(std::sqrt(std::max(0.0f, avg)) * 2.4f, 0.0f, 1.5f);
         // Fast attack, smooth decay
         float alpha = (scaled > dst[b]) ? 0.65f : 0.28f;
         dst[b] = dst[b] * (1.0f - alpha) + scaled * alpha;
     }
+}
+
+template <size_t N>
+bool decayToZero(std::array<float, N>& dst) {
+    bool anyNonZero = false;
+    for (size_t b = 0; b < N; ++b) {
+        if (dst[b] > 1e-4f) {
+            dst[b] *= 0.72f;
+            anyNonZero = true;
+        } else {
+            dst[b] = 0.0f;
+        }
+    }
+    return anyNonZero;
 }
 
 } // namespace
@@ -121,11 +148,38 @@ void AudioCapture::captureLoop() {
     }
 
     AudioSpectrum local{};
+    const BandLut<16> lut16(kFftSize / 2);
+    const BandLut<32> lut32(kFftSize / 2);
+    const BandLut<64> lut64(kFftSize / 2);
+    bool wasSilent = true;
 
     while (running_.load()) {
         if (pa_simple_read(s, interleaved.data(), interleaved.size() * sizeof(float), &err) < 0) {
             break;
         }
+        float peak = 0.0f;
+        for (float v : interleaved) {
+            float av = std::abs(v);
+            if (av > peak) peak = av;
+        }
+        if (peak < 1e-6f) {
+            if (wasSilent) continue;
+            bool d = false;
+            d |= decayToZero(local.left16);
+            d |= decayToZero(local.right16);
+            d |= decayToZero(local.left32);
+            d |= decayToZero(local.right32);
+            d |= decayToZero(local.left64);
+            d |= decayToZero(local.right64);
+            wasSilent = !d;
+            {
+                std::lock_guard<std::mutex> lock(mtx_);
+                current_ = local;
+            }
+            continue;
+        }
+        wasSilent = false;
+
         for (int i = 0; i < kFftSize; ++i) {
             fftL[i] = {interleaved[i * 2 + 0] * hann[i], 0.0f};
             fftR[i] = {interleaved[i * 2 + 1] * hann[i], 0.0f};
@@ -138,12 +192,12 @@ void AudioCapture::captureLoop() {
             magR[i] = std::abs(fftR[i]) / (kFftSize * 0.25f);
         }
 
-        computeBands(magL, local.left16);
-        computeBands(magR, local.right16);
-        computeBands(magL, local.left32);
-        computeBands(magR, local.right32);
-        computeBands(magL, local.left64);
-        computeBands(magR, local.right64);
+        computeBands(magL, lut16, local.left16);
+        computeBands(magR, lut16, local.right16);
+        computeBands(magL, lut32, local.left32);
+        computeBands(magR, lut32, local.right32);
+        computeBands(magL, lut64, local.left64);
+        computeBands(magR, lut64, local.right64);
 
         {
             std::lock_guard<std::mutex> lock(mtx_);

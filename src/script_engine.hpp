@@ -6,6 +6,7 @@
 #include <QJSEngine>
 #include <QJSValue>
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -16,6 +17,8 @@ namespace we {
 struct LiveNodeState {
     int id = -1;
     int parent = -1;
+    int parentIdx = -1;
+    uint8_t visitState = 0;
     std::string name;
 
     // Local (script-writable) properties
@@ -27,6 +30,8 @@ struct LiveNodeState {
     Vec3 localColor{1, 1, 1};
     Vec2 size{100.0f, 100.0f};
     std::string localText;
+    bool hasWorkingTextScript = false;
+    int textureFrame = -1; // -1 = auto animate, >= 0 = script-selected frame
 
     // Resolved world properties (computed from parent chain each frame)
     bool worldVisible = true;
@@ -38,6 +43,7 @@ struct LiveNodeState {
     QJSValue jsLayerObj;
     bool lastJsVisible = true;
     float lastJsAlpha = 1.0f;
+    bool watched = false;
 };
 
 class SceneScriptEngine {
@@ -51,6 +57,7 @@ public:
 private:
     struct CompiledScript {
         int objectId = -1;
+        size_t nodeIdx = 0;
         std::string propName; // "visible", "alpha", "origin", "scale", "angles", "color", "text"
         QJSValue initFn;
         QJSValue updateFn;
@@ -62,15 +69,21 @@ private:
     };
 
     void resolveAllWorldTransforms();
+    void markWatched(size_t idx);
+    void drainWatchQueue();
     QJSValue readPropAsJS(const LiveNodeState& node, const std::string& prop);
     void writeJSToProp(LiveNodeState& node, const std::string& prop, const QJSValue& val);
 
     std::unique_ptr<QJSEngine> js_;
+    QJSValue jsGlobalObj_;
     QJSValue jsEngineObj_;
     QJSValue jsInputObj_;
-    QJSValue jsAudio16_;
-    QJSValue jsAudio32_;
-    QJSValue jsAudio64_;
+    QJSValue jsCursorScreenPos_;
+    QJSValue jsCursorWorldPos_;
+    QJSValue jsWatchQueue_;
+    QJSValue jsAudio16L_, jsAudio16R_, jsAudio16A_;
+    QJSValue jsAudio32L_, jsAudio32R_, jsAudio32A_;
+    QJSValue jsAudio64L_, jsAudio64R_, jsAudio64A_;
     QJSValue jsVec2Ctor_;
     QJSValue jsVec3Ctor_;
 
@@ -79,8 +92,11 @@ private:
     bool prevPointerDown_ = false;
     float prevPointerX_ = 0.5f;
     float prevPointerY_ = 0.5f;
-    std::unordered_map<int, LiveNodeState> nodes_;
-    std::vector<int> nodeOrder_;
+    bool prevAudioSilent_ = false;
+    int lastWatchQueueLen_ = 0;
+    std::vector<LiveNodeState> nodePool_;
+    std::unordered_map<int, size_t> idToIdx_;
+    std::vector<size_t> watchedIndices_;
     std::vector<CompiledScript> compiledScripts_;
 };
 
