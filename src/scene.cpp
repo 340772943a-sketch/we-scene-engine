@@ -397,6 +397,9 @@ bool loadScene(
             img.scale = worldScale;
             img.angles = worldAngles;
             if (obj.contains("size")) img.size = parseWeVec2(obj["size"], {(float)outScene.general.orthoWidth, (float)outScene.general.orthoHeight});
+            if (obj.contains("alignment") && obj["alignment"].is_string()) {
+                img.alignment = obj["alignment"].get<std::string>();
+            }
             if (obj.contains("alpha")) img.alpha = evalUserFloat(obj["alpha"], userProps, 1.0f);
             if (obj.contains("color")) img.color = evalUserVec3(obj["color"], userProps, {1, 1, 1});
             if (obj.contains("colorBlendMode")) img.colorBlendMode = (int)parseWeFloat(obj["colorBlendMode"], 0.0f);

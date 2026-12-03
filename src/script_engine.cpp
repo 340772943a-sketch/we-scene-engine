@@ -74,7 +74,7 @@ Vec3.prototype.normalize = function() { var l = this.length(); return l > 1e-8 ?
 Vec3.prototype.dot = function(v) { return this.x * v.x + this.y * v.y + this.z * (v.z || 0); };
 Vec3.prototype.cross = function(v) { return new Vec3(this.y * v.z - this.z * v.y, this.z * v.x - this.x * v.z, this.x * v.y - this.y * v.x); };
 Vec3.prototype.distance = function(v) { return this.subtract(v).length(); };
-Vec3.prototype.mix = function(v, t) { return new Vec3(this.x + (v.x - this.x) * t, this.y + (v.y - this.y) * t, this.z + ((v.z || 0) - this.z) * t); };
+Vec3.prototype.mix = function(v, t) { return (!v || typeof v !== 'object') ? this.copy() : new Vec3(this.x + (v.x - this.x) * t, this.y + (v.y - this.y) * t, this.z + ((v.z || 0) - this.z) * t); };
 Vec3.prototype.toString = function() { return this.x + ' ' + this.y + ' ' + this.z; };
 
 function createScriptProperties() {
@@ -521,14 +521,15 @@ void SceneScriptEngine::update(double dt, double elapsedTime, const AudioSpectru
         if (cs.failed || !cs.updateFn.isCallable()) continue;
         auto it = nodes_.find(cs.objectId);
         if (it == nodes_.end()) continue;
-        if (cs.propName != "visible" && !it->second.worldVisible) continue;
 
         QJSValue curVal = readPropAsJS(it->second, cs.propName);
         QJSValue res = cs.updateFn.call({curVal});
         if (res.isError()) {
             cs.failed = true;
-            std::cerr << "[Script] Runtime error on obj " << cs.objectId << "." << cs.propName
-                      << ": " << res.toString().toStdString() << "\n";
+            if (it->second.worldVisible) {
+                std::cerr << "[Script] Runtime error on obj " << cs.objectId << "." << cs.propName
+                          << ": " << res.toString().toStdString() << "\n";
+            }
             continue;
         }
         if (!res.isUndefined() && !res.isNull()) {

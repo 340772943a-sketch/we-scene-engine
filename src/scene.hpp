@@ -58,6 +58,7 @@ struct ImageObjectDef {
     Vec3 scale{1, 1, 1};
     Vec3 angles{0, 0, 0};
     Vec2 size{1920, 1080};
+    std::string alignment = "center";
     float alpha = 1.0f;
     Vec3 color{1, 1, 1};
     int colorBlendMode = 0; // Wallpaper Engine object-level blend mode (0=normal, 2=multiply, 7=screen, 9/31=additive)

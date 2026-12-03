@@ -165,6 +165,18 @@ void makeModel3DPerspRowMat(float out[16], const float viewProj[16], const Vec3&
     makePerspScaledRowMat(out, viewProj, origin, scale.x, scale.y, scale.z, angles);
 }
 
+Vec3 applyAlignmentOffset(const Vec3& origin, const Vec2& size, const Vec3& scale, const Vec3& angles, const std::string& align) {
+    if (align.empty() || align == "center") return origin;
+    float dx = 0.0f, dy = 0.0f;
+    if (align.find("left") != std::string::npos) dx = size.x * 0.5f * scale.x;
+    else if (align.find("right") != std::string::npos) dx = -size.x * 0.5f * scale.x;
+    if (align.find("top") != std::string::npos) dy = -size.y * 0.5f * scale.y;
+    else if (align.find("bottom") != std::string::npos) dy = size.y * 0.5f * scale.y;
+    if (dx == 0.0f && dy == 0.0f) return origin;
+    Vec3 rot = rotateEuler({dx, dy, 0.0f}, angles);
+    return {origin.x + rot.x, origin.y + rot.y, origin.z + rot.z};
+}
+
 } // namespace
 
 bool SceneRenderer::init(QOpenGLFunctions_3_3_Core* gl, const SceneData& scene) {
@@ -881,8 +893,8 @@ void SceneRenderer::render(
                 QFontMetrics fm(font);
                 QString qtxt = QString::fromStdString(curStr);
                 QRect br = fm.boundingRect(QRect(0, 0, 3840, 1024), Qt::AlignCenter, qtxt);
-                int tw = std::clamp(br.width() + pxSize / 2 + 16, 16, 3840);
-                int th = std::clamp(br.height() + pxSize / 3 + 12, 16, 1024);
+                int tw = std::clamp(br.width() + 10, 10, 3840);
+                int th = std::clamp(br.height() + 10, 10, 1024);
                 QImage img(tw, th, QImage::Format_RGBA8888);
                 img.fill(Qt::transparent);
                 QPainter p(&img);
@@ -916,11 +928,8 @@ void SceneRenderer::render(
                 gl->glBindFramebuffer(GL_FRAMEBUFFER, sceneFbo_.fbo);
                 gl->glViewport(0, 0, fboWidth_, fboHeight_);
                 setBlendMode(gl, "translucent");
-                Vec3 alignedOrig = rt.def.origin;
-                if (rt.def.hAlign == "left") alignedOrig.x += rt.texW * 0.5f * rt.def.scale.x;
-                else if (rt.def.hAlign == "right") alignedOrig.x -= rt.texW * 0.5f * rt.def.scale.x;
-                if (rt.def.vAlign == "top") alignedOrig.y -= rt.texH * 0.5f * rt.def.scale.y;
-                else if (rt.def.vAlign == "bottom") alignedOrig.y += rt.texH * 0.5f * rt.def.scale.y;
+                std::string textAlign = rt.def.hAlign + "_" + rt.def.vAlign;
+                Vec3 alignedOrig = applyAlignmentOffset(rt.def.origin, {(float)rt.texW, (float)rt.texH}, rt.def.scale, rt.def.angles, textAlign);
 
                 float objMat[16];
                 if (scene_.general.isPerspective) {
@@ -1008,12 +1017,13 @@ void SceneRenderer::render(
             }
             setBlendMode(gl, blendMode);
 
+            Vec3 alignedOrig = applyAlignmentOffset(img.def.origin, img.def.size, img.def.scale, img.def.angles, img.def.alignment);
             float objMat[16];
             if (scene_.general.isPerspective) {
-                makeImagePerspRowMat(objMat, viewProjMat, img.def.origin, img.def.size, img.def.scale, img.def.angles);
+                makeImagePerspRowMat(objMat, viewProjMat, alignedOrig, img.def.size, img.def.scale, img.def.angles);
             } else {
                 makeImageOrthoRowMat(objMat, (float)scene_.general.orthoWidth, (float)scene_.general.orthoHeight,
-                                     img.def.origin, img.def.size, img.def.scale, img.def.angles.z);
+                                     alignedOrig, img.def.size, img.def.scale, img.def.angles.z);
             }
             gl->glUseProgram(progGenericImage_);
             gl->glUniformMatrix4fv(gl->glGetUniformLocation(progGenericImage_, "g_ModelViewProjectionMatrix"), 1, GL_FALSE, objMat);
@@ -1171,11 +1181,14 @@ void SceneRenderer::render(
         float objMat[16];
         if (img.def.isFullscreenLayer) {
             makeIdentityRowMat(objMat);
-        } else if (scene_.general.isPerspective) {
-            makeImagePerspRowMat(objMat, viewProjMat, img.def.origin, img.def.size, img.def.scale, img.def.angles);
         } else {
-            makeImageOrthoRowMat(objMat, (float)scene_.general.orthoWidth, (float)scene_.general.orthoHeight,
-                                 img.def.origin, img.def.size, img.def.scale, img.def.angles.z);
+            Vec3 alignedOrig = applyAlignmentOffset(img.def.origin, img.def.size, img.def.scale, img.def.angles, img.def.alignment);
+            if (scene_.general.isPerspective) {
+                makeImagePerspRowMat(objMat, viewProjMat, alignedOrig, img.def.size, img.def.scale, img.def.angles);
+            } else {
+                makeImageOrthoRowMat(objMat, (float)scene_.general.orthoWidth, (float)scene_.general.orthoHeight,
+                                     alignedOrig, img.def.size, img.def.scale, img.def.angles.z);
+            }
         }
         gl->glUseProgram(progGenericImage_);
         gl->glUniformMatrix4fv(gl->glGetUniformLocation(progGenericImage_, "g_ModelViewProjectionMatrix"), 1, GL_FALSE, objMat);
