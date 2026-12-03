@@ -25,9 +25,17 @@ struct AudioScriptBinding {
     float smoothState = 0.0f;
 };
 
+struct EffectFboDef {
+    std::string name;
+    int scale = 1;
+    int fit = 0;
+};
+
 struct EffectPassDef {
     std::string shaderName; // e.g. "effects/shake"
     std::string blending = "normal";
+    std::string target; // empty = default pingPong output, else named custom FBO
+    std::map<int, std::string> binds; // texture unit -> "previous" or custom FBO name
     std::map<std::string, int> combos;
     std::map<std::string, nlohmann::json> constantShaderValues;
     std::map<std::string, AudioScriptBinding> audioScripts;
@@ -37,6 +45,7 @@ struct EffectPassDef {
 struct EffectDef {
     std::string file;
     bool visible = true;
+    std::vector<EffectFboDef> fbos;
     std::vector<EffectPassDef> passes;
 };
 
@@ -149,6 +158,7 @@ struct SceneNodeDef {
     Vec3 scale{1, 1, 1};
     Vec3 angles{0, 0, 0};
     Vec3 color{1, 1, 1};
+    Vec2 size{100.0f, 100.0f};
     std::string text;
 };
 

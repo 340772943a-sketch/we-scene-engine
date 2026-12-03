@@ -311,6 +311,15 @@ bool loadScene(
         snd.scale = nf.scale;
         snd.angles = nf.angles;
         snd.color = obj.contains("color") ? evalUserVec3(obj["color"], userProps, {1, 1, 1}) : Vec3{1, 1, 1};
+        if (obj.contains("size")) {
+            snd.size = parseWeVec2(obj["size"], {(float)outScene.general.orthoWidth, (float)outScene.general.orthoHeight});
+        } else if (obj.contains("image") && obj["image"].is_string()) {
+            nlohmann::json mj;
+            if (loadJsonFile(sceneDir / obj["image"].get<std::string>(), mj)) {
+                snd.size.x = mj.contains("width") ? parseWeFloat(mj["width"], (float)outScene.general.orthoWidth) : (float)outScene.general.orthoWidth;
+                snd.size.y = mj.contains("height") ? parseWeFloat(mj["height"], (float)outScene.general.orthoHeight) : (float)outScene.general.orthoHeight;
+            }
+        }
         if (obj.contains("text")) {
             const auto& tv = obj["text"];
             if (tv.is_string()) snd.text = tv.get<std::string>();
@@ -454,19 +463,15 @@ bool loadScene(
                     if (!loadJsonFile(sceneDir / eff.file, effJson)) continue;
                     if (!effJson.contains("passes") || !effJson["passes"].is_array()) continue;
 
-                    // Skip multi-FBO effects that require custom named render targets (e.g. cursorripple, multi-pass blur)
-                    // so they don't overwrite the ping-pong color buffer with intermediate simulation/downsample data.
-                    std::string customTargetName;
-                    for (const auto& ep : effJson["passes"]) {
-                        if (ep.is_object() && ep.contains("target") && ep["target"].is_string() && !ep["target"].get<std::string>().empty()) {
-                            customTargetName = ep["target"].get<std::string>();
-                            break;
+                    if (effJson.contains("fbos") && effJson["fbos"].is_array()) {
+                        for (const auto& fb : effJson["fbos"]) {
+                            if (!fb.is_object() || !fb.contains("name") || !fb["name"].is_string()) continue;
+                            EffectFboDef fd;
+                            fd.name = fb["name"].get<std::string>();
+                            fd.scale = fb.contains("scale") ? std::max(1, (int)parseWeFloat(fb["scale"], 1.0f)) : 1;
+                            fd.fit = fb.contains("fit") ? (int)parseWeFloat(fb["fit"], 0.0f) : 0;
+                            eff.fbos.push_back(std::move(fd));
                         }
-                    }
-                    if (!customTargetName.empty()) {
-                        std::cerr << "[Unsupported] Skipping multi-target effect \"" << eff.file
-                                  << "\" on \"" << img.name << "\" (custom render target \"" << customTargetName << "\")\n";
-                        continue;
                     }
 
                     const auto& scenePasses = effObj.contains("passes") && effObj["passes"].is_array() ? effObj["passes"] : nlohmann::json::array();
@@ -483,6 +488,35 @@ bool loadScene(
                         EffectPassDef passDef;
                         passDef.shaderName = mp.value("shader", "");
                         passDef.blending = mp.value("blending", "normal");
+                        if (ep.contains("target") && ep["target"].is_string()) {
+                            passDef.target = ep["target"].get<std::string>();
+                            if (!passDef.target.empty()) {
+                                bool hasFbo = false;
+                                for (const auto& fd : eff.fbos) {
+                                    if (fd.name == passDef.target) {
+                                        hasFbo = true;
+                                        break;
+                                    }
+                                }
+                                if (!hasFbo) {
+                                    EffectFboDef synth;
+                                    synth.name = passDef.target;
+                                    if (synth.name.find("Half") != std::string::npos) synth.scale = 2;
+                                    else if (synth.name.find("Quarter") != std::string::npos) synth.scale = 4;
+                                    else if (synth.name.find("Eight") != std::string::npos) synth.scale = 8;
+                                    eff.fbos.push_back(std::move(synth));
+                                }
+                            }
+                        }
+                        if (ep.contains("bind") && ep["bind"].is_array()) {
+                            for (const auto& b : ep["bind"]) {
+                                if (!b.is_object() || !b.contains("name") || !b["name"].is_string() || !b.contains("index")) continue;
+                                int idx = (int)parseWeFloat(b["index"], -1.0f);
+                                if (idx >= 0 && idx < 8) {
+                                    passDef.binds[idx] = b["name"].get<std::string>();
+                                }
+                            }
+                        }
 
                         // Material default combos
                         if (mp.contains("combos") && mp["combos"].is_object()) {

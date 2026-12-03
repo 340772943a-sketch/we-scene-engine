@@ -113,6 +113,11 @@ std::string resolveIncludes(const std::string& src, const std::filesystem::path&
                 oss << "// built-in: " << inc << "\n";
             } else if (inc == "common_blending.h") {
                 oss << shaders::kCommonBlending << "\n";
+            } else if (inc == "common_composite.h") {
+                if (included.insert("common_blending.h").second) {
+                    oss << shaders::kCommonBlending << "\n";
+                }
+                oss << shaders::kCommonComposite << "\n";
             } else if (inc == "common_perspective.h") {
                 oss << shaders::kCommonPerspective << "\n";
             } else if (inc == "common_blur.h") {
@@ -134,10 +139,9 @@ std::string resolveIncludes(const std::string& src, const std::filesystem::path&
 }
 
 std::string transpileWeGlsl(
-    const std::string& rawSrc,
+    const std::string& resolvedBody,
     bool isVertex,
     const std::map<std::string, int>& combos,
-    const std::filesystem::path& sceneRoot,
     const std::string& vertTexCoordType = "",
     bool renameTexCoordVarying = false)
 {
@@ -151,11 +155,8 @@ std::string transpileWeGlsl(
         header << "out vec4 _we_FragColor;\n";
     }
 
-    std::set<std::string> included;
-    std::string body = resolveIncludes(rawSrc, sceneRoot, included);
-
     // Strip any existing #version lines
-    body = std::regex_replace(body, std::regex(R"(^\s*#version[^\n]*\n)"), "");
+    std::string body = std::regex_replace(resolvedBody, std::regex(R"(^\s*#version[^\n]*\n)"), "");
 
     std::string fragTexCoordType;
     if (!isVertex && renameTexCoordVarying) {
@@ -182,6 +183,8 @@ std::string transpileWeGlsl(
     static const std::regex vec3DeclRe(R"(\bvec3\s+([A-Za-z_][A-Za-z0-9_]*)\b)");
     static const std::regex vec4DeclRe(R"(\bvec4\s+([A-Za-z_][A-Za-z0-9_]*)\b)");
     static const std::regex floatDeclRe(R"(\bfloat\s+([A-Za-z_][A-Za-z0-9_]*)\b)");
+    static const std::regex boolDeclRe(R"(\bbool\s+([A-Za-z_][A-Za-z0-9_]*)\b)");
+    static const std::regex intStepRe(R"(^(\s*)int(\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*step\s*\(.*))");
     static const std::regex vec2AssignOpRe(R"(^(\s*vec2\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*)([A-Za-z_][A-Za-z0-9_]*)(\s*[*+\-/].*)$)");
     static const std::regex varAssignVarRe(R"(^(\s*)([A-Za-z_][A-Za-z0-9_]*)(\s*=\s*)([A-Za-z_][A-Za-z0-9_]*)(\s*;.*)$)");
     static const std::regex vec3FromVec4CallRe(R"(^(\s*vec3\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*(?:texSample2D|vec4)\s*\(.*\))(\s*;.*)$)");
@@ -191,7 +194,7 @@ std::string transpileWeGlsl(
 
     int ifDepth = 0;
     bool injectedLocalTc = false;
-    std::set<std::string> vec2Vars, vec3Vars, vec4Vars, floatVars;
+    std::set<std::string> vec2Vars, vec3Vars, vec4Vars, floatVars, boolVars;
     while (std::getline(iss, line)) {
         if (std::regex_search(line, ifStartRe)) {
             ++ifDepth;
@@ -207,11 +210,14 @@ std::string transpileWeGlsl(
         if (std::smatch vm; std::regex_search(line, vm, vec3DeclRe)) vec3Vars.insert(vm[1].str());
         if (std::smatch vm; std::regex_search(line, vm, vec4DeclRe)) vec4Vars.insert(vm[1].str());
         if (std::smatch vm; std::regex_search(line, vm, floatDeclRe)) floatVars.insert(vm[1].str());
+        if (std::smatch vm; std::regex_search(line, vm, boolDeclRe)) boolVars.insert(vm[1].str());
 
         if (std::smatch am; std::regex_match(line, am, vec2AssignOpRe)) {
             if (vec4Vars.count(am[2].str()) || vec3Vars.count(am[2].str())) {
                 line = am[1].str() + am[2].str() + ".xy" + am[3].str();
             }
+        } else if (std::smatch am; std::regex_match(line, am, intStepRe)) {
+            line = am[1].str() + "float" + am[2].str();
         } else if (std::smatch am; std::regex_match(line, am, varAssignVarRe)) {
             if (vec2Vars.count(am[2].str()) && (vec4Vars.count(am[4].str()) || vec3Vars.count(am[4].str()))) {
                 line = am[1].str() + am[2].str() + am[3].str() + am[4].str() + ".xy" + am[5].str();
@@ -237,9 +243,17 @@ std::string transpileWeGlsl(
         if (line.find("#if") != std::string::npos || line.find("#elif") != std::string::npos) {
             line = std::regex_replace(line, std::regex(R"(^(\s*#\s*(?:if|elif)\b[^;\n]*);\s*$)"), "$1");
         }
-        // HLSL allows `float *= boolExpr;` (e.g. `bar *= a > 0.0 && b < 1.0;`), GLSL requires explicit float(...)
+        // HLSL allows `float *= boolExpr;` (e.g. `bar *= a > 0.0 && b < 1.0;` or `barLeft *= isLeftChannel;`), GLSL requires explicit float(...)
         if (line.find("*=") != std::string::npos && (line.find("&&") != std::string::npos || line.find("||") != std::string::npos)) {
             line = std::regex_replace(line, std::regex(R"((\b[A-Za-z_]\w*\s*\*=)\s*([^;\n]*(?:&&|\|\|)[^;\n]*);)"), "$1 float($2);");
+        }
+        if (!boolVars.empty() && line.find("*=") != std::string::npos) {
+            for (const auto& bv : boolVars) {
+                if (line.find(bv) != std::string::npos) {
+                    std::regex bvRe(R"((\*=\s*)\b)" + bv + R"(\b)");
+                    line = std::regex_replace(line, bvRe, "$1float(" + bv + ")");
+                }
+            }
         }
 
         if (isVertex) {
@@ -356,9 +370,13 @@ CompiledShader compileWeShader(QOpenGLFunctions_3_3_Core* gl, const ShaderCompil
         return result;
     }
 
+    std::set<std::string> vertInc, fragInc;
+    std::string vertResolved = resolveIncludes(vertRaw, req.sceneRoot, vertInc);
+    std::string fragResolved = resolveIncludes(fragRaw, req.sceneRoot, fragInc);
+
     std::map<std::string, int> combos;
-    parseMetadataFromSource(vertRaw, combos, result.uniforms);
-    parseMetadataFromSource(fragRaw, combos, result.uniforms);
+    parseMetadataFromSource(vertResolved, combos, result.uniforms);
+    parseMetadataFromSource(fragResolved, combos, result.uniforms);
 
     // Deduplicate and index uniforms
     std::unordered_map<std::string, UniformMeta> merged;
@@ -400,13 +418,15 @@ CompiledShader compileWeShader(QOpenGLFunctions_3_3_Core* gl, const ShaderCompil
         std::smatch mv, mf;
         if (std::regex_search(vertRaw, mv, vtcRe)) vertTexCoordType = mv[1].str();
         if (std::regex_search(fragRaw, mf, vtcRe)) fragTexCoordType = mf[1].str();
+        bool hasArrayTc = std::regex_search(vertRaw, std::regex(R"(\bv_TexCoord\s*\[)")) ||
+                          std::regex_search(fragRaw, std::regex(R"(\bv_TexCoord\s*\[)"));
         bool typeMismatch = (!vertTexCoordType.empty() && !fragTexCoordType.empty() && vertTexCoordType != fragTexCoordType);
         bool fragMutates = std::regex_search(fragRaw, std::regex(R"(\bv_TexCoord(?:\.[xyzwrgba]+)?\s*(?:\+|-|\*|/)?=[^=])"));
-        renameTexCoordVarying = typeMismatch || fragMutates;
+        renameTexCoordVarying = !hasArrayTc && (typeMismatch || fragMutates);
     }
 
-    std::string vertGlsl = transpileWeGlsl(vertRaw, true, combos, req.sceneRoot, vertTexCoordType, renameTexCoordVarying);
-    std::string fragGlsl = transpileWeGlsl(fragRaw, false, combos, req.sceneRoot, vertTexCoordType, renameTexCoordVarying);
+    std::string vertGlsl = transpileWeGlsl(vertResolved, true, combos, vertTexCoordType, renameTexCoordVarying);
+    std::string fragGlsl = transpileWeGlsl(fragResolved, false, combos, vertTexCoordType, renameTexCoordVarying);
 
     GLuint vs = compileStage(gl, GL_VERTEX_SHADER, vertGlsl, result.errorLog);
     GLuint fs = compileStage(gl, GL_FRAGMENT_SHADER, fragGlsl, result.errorLog);

@@ -74,6 +74,7 @@ Vec3.prototype.normalize = function() { var l = this.length(); return l > 1e-8 ?
 Vec3.prototype.dot = function(v) { return this.x * v.x + this.y * v.y + this.z * (v.z || 0); };
 Vec3.prototype.cross = function(v) { return new Vec3(this.y * v.z - this.z * v.y, this.z * v.x - this.x * v.z, this.x * v.y - this.y * v.x); };
 Vec3.prototype.distance = function(v) { return this.subtract(v).length(); };
+Vec3.prototype.mix = function(v, t) { return new Vec3(this.x + (v.x - this.x) * t, this.y + (v.y - this.y) * t, this.z + ((v.z || 0) - this.z) * t); };
 Vec3.prototype.toString = function() { return this.x + ' ' + this.y + ' ' + this.z; };
 
 function createScriptProperties() {
@@ -139,15 +140,31 @@ var input = {
 };
 
 var _weLayersByName = {};
+var _weAllLayers = [];
 var _weDummyVideoTex = { play: function() {}, pause: function() {}, stop: function() {}, isPlaying: function() { return true; } };
-var _weDummyAnim = { play: function() {}, pause: function() {}, stop: function() {}, isPlaying: function() { return false; }, setFrame: function() {}, getFrame: function() { return 0; }, getFrameCount: function() { return 1; } };
+var _weDummyAnim = { frameCount: 1, rate: 1, play: function() {}, pause: function() {}, stop: function() {}, isPlaying: function() { return false; }, setFrame: function() {}, getFrame: function() { return 0; }, getFrameCount: function() { return 1; } };
 function _weAttachLayerMethods(obj) {
     obj.getVideoTexture = function() { return _weDummyVideoTex; };
     obj.getAnimation = function() { return _weDummyAnim; };
     obj.getAnimationLayer = function() { return _weDummyAnim; };
     obj.getTextureAnimation = function() { return _weDummyAnim; };
     obj.getParent = function() { return this._parent || null; };
-    obj.getTransformMatrix = function() { return [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]; };
+    obj.getTransformMatrix = function() {
+        var ox = this.origin ? this.origin.x : 0;
+        var oy = this.origin ? this.origin.y : 0;
+        var oz = this.origin ? this.origin.z : 0;
+        var cur = this._parent;
+        while (cur) {
+            var sx = cur.scale ? cur.scale.x : 1;
+            var sy = cur.scale ? cur.scale.y : 1;
+            var sz = cur.scale ? cur.scale.z : 1;
+            ox = (cur.origin ? cur.origin.x : 0) + ox * sx;
+            oy = (cur.origin ? cur.origin.y : 0) + oy * sy;
+            oz = (cur.origin ? cur.origin.z : 0) + oz * sz;
+            cur = cur._parent;
+        }
+        return { m: [1,0,0,0, 0,1,0,0, 0,0,1,0, ox,oy,oz,1] };
+    };
     obj.play = function() {};
     obj.pause = function() {};
     obj.stop = function() {};
@@ -156,15 +173,9 @@ function _weAttachLayerMethods(obj) {
 }
 var thisScene = {
     getLayer: function(name) { return _weLayersByName[name] || null; },
-    enumerateLayers: function() {
-        var arr = [];
-        for (var k in _weLayersByName) {
-            if (Object.prototype.hasOwnProperty.call(_weLayersByName, k)) arr.push(_weLayersByName[k]);
-        }
-        return arr;
-    },
-    getLayerCount: function() { return Object.keys(_weLayersByName).length; },
-    getInitialLayerCount: function() { return Object.keys(_weLayersByName).length; },
+    enumerateLayers: function() { return _weAllLayers.slice(); },
+    getLayerCount: function() { return _weAllLayers.length; },
+    getInitialLayerCount: function() { return _weAllLayers.length; },
     createLayer: function(cfg) { return _weAttachLayerMethods(cfg || {}); },
     on: function() {}
 };
@@ -290,6 +301,7 @@ void SceneScriptEngine::init(const SceneData& scene) {
         st.localScale = n.scale;
         st.localAngles = n.angles;
         st.localColor = n.color;
+        st.size = n.size;
         st.localText = n.text;
         nodes_[st.id] = st;
         nodeOrder_.push_back(st.id);
@@ -322,14 +334,16 @@ void SceneScriptEngine::init(const SceneData& scene) {
     jsEngineObj_.setProperty("userProperties", jsonToJS(*js_, scene.resolvedUserProps));
 
     QJSValue layersMap = glob.property("_weLayersByName");
+    QJSValue allLayers = glob.property("_weAllLayers");
     QJSValue attachFn = glob.property("_weAttachLayerMethods");
+    uint layerIdx = 0;
     for (int id : nodeOrder_) {
         auto& n = nodes_[id];
-        if (n.name.empty()) continue;
         QJSValue lobj = js_->newObject();
         lobj.setProperty("name", QString::fromStdString(n.name));
         lobj.setProperty("visible", n.localVisible);
         lobj.setProperty("alpha", (double)n.localAlpha);
+        lobj.setProperty("size", jsVec2Ctor_.callAsConstructor({n.size.x, n.size.y}));
         lobj.setProperty("origin", jsVec3Ctor_.callAsConstructor({n.localOrigin.x, n.localOrigin.y, n.localOrigin.z}));
         lobj.setProperty("scale", jsVec3Ctor_.callAsConstructor({n.localScale.x, n.localScale.y, n.localScale.z}));
         lobj.setProperty("angles", jsVec3Ctor_.callAsConstructor({n.localAngles.x * kRad2Deg, n.localAngles.y * kRad2Deg, n.localAngles.z * kRad2Deg}));
@@ -338,7 +352,10 @@ void SceneScriptEngine::init(const SceneData& scene) {
         n.jsLayerObj = lobj;
         n.lastJsVisible = n.localVisible;
         n.lastJsAlpha = n.localAlpha;
-        layersMap.setProperty(QString::fromStdString(n.name), lobj);
+        allLayers.setProperty(layerIdx++, lobj);
+        if (!n.name.empty()) {
+            layersMap.setProperty(QString::fromStdString(n.name), lobj);
+        }
     }
     // Wire parent references on JS layer proxies so layer.getParent() works
     for (int id : nodeOrder_) {
@@ -364,8 +381,8 @@ void SceneScriptEngine::init(const SceneData& scene) {
         }
 
         QJSValue propOv = jsonToJS(*js_, sb.scriptProperties);
-        QJSValue thisLayer = layersMap.property(QString::fromStdString(nodes_[sb.objectId].name));
-        if (thisLayer.isUndefined()) thisLayer = js_->newObject();
+        QJSValue thisLayer = nodes_[sb.objectId].jsLayerObj;
+        if (!thisLayer.isObject()) thisLayer = js_->newObject();
 
         QJSValue mod = factory.call({propOv, thisLayer});
         if (mod.isError() || !mod.isObject()) {
@@ -504,6 +521,7 @@ void SceneScriptEngine::update(double dt, double elapsedTime, const AudioSpectru
         if (cs.failed || !cs.updateFn.isCallable()) continue;
         auto it = nodes_.find(cs.objectId);
         if (it == nodes_.end()) continue;
+        if (cs.propName != "visible" && !it->second.worldVisible) continue;
 
         QJSValue curVal = readPropAsJS(it->second, cs.propName);
         QJSValue res = cs.updateFn.call({curVal});

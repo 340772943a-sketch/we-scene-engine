@@ -229,6 +229,51 @@ vec3 ApplyBlending(int mode, vec3 bg, vec3 fg, float alpha) {
 }
 )GLSL";
 
+inline constexpr const char* kCommonComposite = R"GLSL(
+#ifndef COMPOSITE
+#define COMPOSITE 0
+#endif
+#ifndef BLENDMODE
+#define BLENDMODE 0
+#endif
+#ifndef COMPOSITEMONO
+#define COMPOSITEMONO 0
+#endif
+
+#if COMPOSITE != 0
+uniform vec3 g_CompositeColor; // {"material":"compositecolor","default":"1 1 1"}
+uniform float g_CompositeAlpha; // {"material":"compositealpha","default":1.0}
+uniform vec2 g_CompositeOffset; // {"material":"compositeoffset","default":"0 0"}
+#endif
+
+vec2 ApplyCompositeOffset(vec2 uv, vec2 res) {
+#if COMPOSITE != 0
+    return uv + g_CompositeOffset / max(vec2(1.0), res);
+#else
+    return uv;
+#endif
+}
+
+vec4 ApplyComposite(vec4 dst, vec4 src) {
+#if COMPOSITEMONO
+    src.rgb = vec3(greyscale(src.rgb));
+#endif
+#if COMPOSITE != 0
+    src.rgb *= g_CompositeColor;
+    src.a = saturate(src.a * g_CompositeAlpha);
+#if COMPOSITE == 1
+    return vec4(ApplyBlending(BLENDMODE, dst.rgb, src.rgb, src.a), max(dst.a, src.a));
+#elif COMPOSITE == 2
+    return vec4(ApplyBlending(BLENDMODE, src.rgb, dst.rgb, dst.a), max(dst.a, src.a));
+#else
+    return vec4(ApplyBlending(BLENDMODE, dst.rgb, src.rgb, dst.a), src.a * dst.a);
+#endif
+#else
+    return src;
+#endif
+}
+)GLSL";
+
 inline constexpr const char* kCommonPerspective = R"GLSL(
 mat3 squareToQuad(vec2 p0, vec2 p1, vec2 p2, vec2 p3) {
     vec2 d1 = p1 - p2;

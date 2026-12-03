@@ -25,6 +25,7 @@ struct LiveNodeState {
     Vec3 localScale{1, 1, 1};
     Vec3 localAngles{0, 0, 0};
     Vec3 localColor{1, 1, 1};
+    Vec2 size{100.0f, 100.0f};
     std::string localText;
 
     // Resolved world properties (computed from parent chain each frame)

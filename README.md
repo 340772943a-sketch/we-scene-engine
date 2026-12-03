@@ -132,6 +132,6 @@ we-scene-engine /path/to/workshop/431960/<id> --props '{"clock": true}' --screen
 ## Credits / 作者与致谢
 
 - Project Author & Maintainer: **[340772943a-sketch](https://github.com/340772943a-sketch)**
-- Architecture & Pair-Programming AI: **[Google Antigravity](https://github.com/google-antigravity) (Gemini)**
+- Architecture & Pair-Programming AI: **[Google Antigravity](https://github.com/google-antigravity) ([Gemini](https://github.com/gemini-code-assist))**
 - Scene Package Unpacking Tool: **[notscuffed/repkg](https://github.com/notscuffed/repkg)** (MIT)
 

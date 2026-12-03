@@ -9,6 +9,7 @@
 
 #include <QOpenGLFunctions_3_3_Core>
 
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -44,6 +45,10 @@ private:
         ImageObjectDef def;
         TextureResource baseTex;
         std::vector<RuntimeEffectPass> activePasses;
+        std::vector<EffectFboDef> fboDefs;
+        std::map<std::string, Framebuffer> customFbos;
+        int customFboBaseW = 0;
+        int customFboBaseH = 0;
         bool hasPuppet = false;
         bool hasFailedEffect = false;
         MdlModel puppetModel;
@@ -80,13 +85,17 @@ private:
     void bindUniformsForPass(
         QOpenGLFunctions_3_3_Core* gl,
         RuntimeEffectPass& pass,
-        GLuint inputTex,
-        int fboW,
-        int fboH,
+        GLuint prevTex,
+        int prevW,
+        int prevH,
+        int outW,
+        int outH,
+        const std::map<std::string, Framebuffer>& customFbos,
         float dt,
         const AudioSpectrum& audio,
         float pointerX,
-        float pointerY);
+        float pointerY,
+        bool pointerDown);
 
     SceneData scene_;
     SceneScriptEngine scriptEngine_;
@@ -125,6 +134,9 @@ private:
     double elapsedTime_ = 0.0;
     float smoothPtrX_ = 0.5f;
     float smoothPtrY_ = 0.5f;
+    float lastSmoothPtrX_ = 0.5f;
+    float lastSmoothPtrY_ = 0.5f;
+    bool ptrInitialized_ = false;
 };
 
 } // namespace we
