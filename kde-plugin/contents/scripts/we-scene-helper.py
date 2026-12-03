@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import base64
+import fcntl
 import glob
 import json
 import os
@@ -8,14 +9,26 @@ import shutil
 import signal
 import subprocess
 import sys
+import urllib.request
 
 CONFIG_DIR = os.path.expanduser("~/.config/we-scene-engine")
+DATA_DIR = os.path.expanduser("~/.local/share/we-scene-engine")
+RUNTIME_DIR = os.path.join(DATA_DIR, "runtime")
+RUNTIME_APPRUN = os.path.join(RUNTIME_DIR, "AppRun")
+RUNTIME_APPIMAGE = os.path.join(DATA_DIR, "we-scene-engine-x86_64.AppImage")
+RELEASE_APPIMAGE_URL = (
+    "https://github.com/340772943a-sketch/we-scene-engine/"
+    "releases/latest/download/we-scene-engine-x86_64.AppImage"
+)
+INSTALL_LOCK_PATH = "/tmp/we-scene-engine-install.lock"
 
 
 def find_engine_bin() -> str:
     env_bin = os.environ.get("WE_SCENE_ENGINE_BIN", "").strip()
     if env_bin:
-        return os.path.expanduser(env_bin)
+        expanded = os.path.expanduser(env_bin)
+        if os.path.isfile(expanded) and os.access(expanded, os.X_OK):
+            return expanded
     in_path = shutil.which("we-scene-engine")
     if in_path:
         return in_path
@@ -23,12 +36,80 @@ def find_engine_bin() -> str:
         "~/.local/bin/we-scene-engine",
         "/usr/local/bin/we-scene-engine",
         "/usr/bin/we-scene-engine",
+        RUNTIME_APPRUN,
+        RUNTIME_APPIMAGE,
         "~/workspace/we-scene-engine/build/we-scene-engine",
     ):
         p = os.path.expanduser(cand)
         if os.path.isfile(p) and os.access(p, os.X_OK):
             return p
-    return "we-scene-engine"
+    return ""
+
+
+def install_engine_core() -> tuple[bool, str]:
+    os.makedirs(DATA_DIR, exist_ok=True)
+    part_path = RUNTIME_APPIMAGE + ".part"
+    extract_tmp = os.path.join(DATA_DIR, "_extract_tmp")
+    with open(INSTALL_LOCK_PATH, "w", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+        existing = find_engine_bin()
+        if existing:
+            return True, existing
+        try:
+            req = urllib.request.Request(
+                RELEASE_APPIMAGE_URL,
+                headers={"User-Agent": "we-scene-engine-kde-plugin/1.0"},
+            )
+            with urllib.request.urlopen(req, timeout=120) as resp, open(part_path, "wb") as out:
+                while True:
+                    chunk = resp.read(262144)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+            os.chmod(part_path, 0o755)
+            os.replace(part_path, RUNTIME_APPIMAGE)
+
+            shutil.rmtree(extract_tmp, ignore_errors=True)
+            os.makedirs(extract_tmp, exist_ok=True)
+            proc = subprocess.run(
+                [RUNTIME_APPIMAGE, "--appimage-extract"],
+                cwd=extract_tmp,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                timeout=120,
+            )
+            extracted_root = os.path.join(extract_tmp, "squashfs-root")
+            extracted_apprun = os.path.join(extracted_root, "AppRun")
+            if proc.returncode == 0 and os.path.isfile(extracted_apprun):
+                shutil.rmtree(RUNTIME_DIR, ignore_errors=True)
+                shutil.move(extracted_root, RUNTIME_DIR)
+                os.chmod(RUNTIME_APPRUN, 0o755)
+                shutil.rmtree(extract_tmp, ignore_errors=True)
+                try:
+                    os.remove(RUNTIME_APPIMAGE)
+                except OSError:
+                    pass
+                return True, RUNTIME_APPRUN
+
+            # Fallback if extraction failed (e.g. direct --appimage-extract-and-run wrapper)
+            shutil.rmtree(extract_tmp, ignore_errors=True)
+            os.makedirs(RUNTIME_DIR, exist_ok=True)
+            with open(RUNTIME_APPRUN, "w", encoding="utf-8") as wf:
+                wf.write(
+                    "#!/bin/sh\n"
+                    f'exec "{RUNTIME_APPIMAGE}" --appimage-extract-and-run "$@"\n'
+                )
+            os.chmod(RUNTIME_APPRUN, 0o755)
+            return True, RUNTIME_APPRUN
+        except Exception as e:
+            shutil.rmtree(extract_tmp, ignore_errors=True)
+            for tmpf in (part_path,):
+                if os.path.exists(tmpf):
+                    try:
+                        os.remove(tmpf)
+                    except OSError:
+                        pass
+            return False, str(e)
 
 
 def strip_html(text: str) -> str:
@@ -226,10 +307,19 @@ def cmd_start(wallpaper_path: str, fps: str, audio: str, props_b64: str, screen:
     except Exception:
         pass
 
+    engine_bin = find_engine_bin()
+    if not engine_bin:
+        ok, info = install_engine_core()
+        if not ok:
+            with open(f"/tmp/we-scene-engine-{safe}.log", "ab") as lf:
+                lf.write(f"[Error] Failed to install renderer core: {info}\n".encode("utf-8"))
+            return
+        engine_bin = info
+
     w = max(320, min(1920, int(float(width or "1920"))))
     h = max(240, min(1080, int(float(height or "1080"))))
     cmd = [
-        find_engine_bin(),
+        engine_bin,
         wallpaper_path,
         "--offscreen", shm_dir,
         "--width", str(w),
@@ -262,7 +352,17 @@ def main():
     if len(sys.argv) < 2:
         return
     mode = sys.argv[1]
-    if mode == "--list" and len(sys.argv) >= 3:
+    if mode == "--check-engine":
+        p = find_engine_bin()
+        print(json.dumps({"installed": bool(p), "path": p}, ensure_ascii=False))
+    elif mode == "--install-engine":
+        ok, info = install_engine_core()
+        print(json.dumps({
+            "ok": ok,
+            "path": info if ok else "",
+            "error": "" if ok else info,
+        }, ensure_ascii=False))
+    elif mode == "--list" and len(sys.argv) >= 3:
         cmd_list(sys.argv[2])
     elif mode == "--read-props" and len(sys.argv) >= 3:
         cmd_read_props(sys.argv[2])

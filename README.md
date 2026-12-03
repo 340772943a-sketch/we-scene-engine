@@ -120,13 +120,16 @@ To load packed `scene.pkg` Workshop directories directly, build or install [nots
 
 ### 3. Install KDE Plasma 6 Wallpaper Plugin
 
+Install via KDE Store (**Get New Plugins...** -> search **WE Scene Engine**) or manually via `kpackagetool6`:
+
 ```bash
 kpackagetool6 --type Plasma/Wallpaper --install ./kde-plugin
 # Or update an existing installation:
 kpackagetool6 --type Plasma/Wallpaper --upgrade ./kde-plugin
 ```
 
-Right-click the KDE desktop -> **Desktop and Wallpaper** -> set Wallpaper Type to **WE Scene Engine**, pick a Steam Workshop (`431960`) scene wallpaper, customize `project.json` options if desired, and click **Apply**.
+Right-click the KDE desktop -> **Desktop and Wallpaper** -> set Wallpaper Type to **WE Scene Engine**, pick a Steam Workshop (`431960`) scene wallpaper, customize `project.json` options if desired, and click **Apply**.  
+The plugin provides a **bilingual (English / Chinese)** settings UI and **automatically downloads & extracts** the portable renderer core on first use if `we-scene-engine` is not already installed system-wide.
 
 ---
 

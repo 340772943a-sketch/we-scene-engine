@@ -21,6 +21,15 @@ ColumnLayout {
     property string currentPreview: ""
     property bool syncingJson: false
 
+    readonly property bool isZh: Qt.locale().name.toLowerCase().indexOf("zh") === 0
+    function tr(zh, en) { return isZh ? zh : en; }
+
+    property bool engineInstalled: true
+    property string enginePath: ""
+    property bool installingEngine: false
+    property string engineError: ""
+    property bool installJustSucceeded: false
+
     readonly property string helperScript: {
         var u = Qt.resolvedUrl("../scripts/we-scene-helper.py").toString();
         return u.startsWith("file://") ? decodeURIComponent(u.slice(7)) : u;
@@ -126,6 +135,51 @@ ColumnLayout {
         }
     }
 
+    Plasma5Support.DataSource {
+        id: engineExec
+        engine: "executable"
+        connectedSources: []
+        onNewData: function(sourceName, data) {
+            var out = (data["stdout"] || "").trim();
+            var errOut = (data["stderr"] || "").trim();
+            disconnectSource(sourceName);
+            if (sourceName.indexOf("--check-engine") >= 0) {
+                try {
+                    var info = JSON.parse(out);
+                    engineInstalled = Boolean(info.installed);
+                    enginePath = info.path || "";
+                } catch (e) {
+                    engineInstalled = false;
+                }
+            } else if (sourceName.indexOf("--install-engine") >= 0) {
+                installingEngine = false;
+                try {
+                    var res = JSON.parse(out);
+                    engineInstalled = Boolean(res.ok);
+                    enginePath = res.path || "";
+                    installJustSucceeded = Boolean(res.ok);
+                    engineError = res.error || "";
+                } catch (e) {
+                    engineInstalled = false;
+                    installJustSucceeded = false;
+                    engineError = errOut || String(e);
+                }
+            }
+        }
+    }
+
+    function checkEngine() {
+        engineExec.connectSource("python3 " + shellQuote(helperScript) + " --check-engine");
+    }
+
+    function installEngine() {
+        if (installingEngine) return;
+        installingEngine = true;
+        engineError = "";
+        installJustSucceeded = false;
+        engineExec.connectSource("python3 " + shellQuote(helperScript) + " --install-engine");
+    }
+
     function saveCurrentProps() {
         var wp = cfg_WallpaperPath || "";
         if (!wp) return;
@@ -149,7 +203,6 @@ ColumnLayout {
 
     function refreshList() {
         var dir = cfg_WorkshopDir || "";
-        if (!dir) return;
         listExec.connectSource("python3 " + shellQuote(helperScript) + " --list " + shellQuote(dir));
     }
 
@@ -162,23 +215,60 @@ ColumnLayout {
     Component.onCompleted: {
         propValues = parsePropsJson();
         rawJsonEdit.text = cfg_PropsJson || "{}";
+        checkEngine();
         refreshList();
         loadWallpaperProps();
+    }
+
+    Kirigami.InlineMessage {
+        Layout.fillWidth: true
+        visible: !root.engineInstalled || root.installingEngine || root.installJustSucceeded || root.engineError !== ""
+        type: root.engineError !== "" ? Kirigami.MessageType.Error : (root.installJustSucceeded ? Kirigami.MessageType.Positive : Kirigami.MessageType.Warning)
+        text: {
+            if (root.installingEngine) {
+                return root.tr(
+                    "正在自动下载并部署免依赖渲染核心（约 74 MB），请稍候…",
+                    "Downloading and extracting portable renderer core (~74 MB), please wait…"
+                );
+            }
+            if (root.engineError !== "") {
+                return root.tr("渲染核心下载失败：", "Failed to download renderer core: ") + root.engineError;
+            }
+            if (root.installJustSucceeded) {
+                return root.tr(
+                    "渲染核心安装完成，现可直接选择壁纸并点击应用！",
+                    "Renderer core installed! Select a wallpaper and click Apply."
+                );
+            }
+            return root.tr(
+                "未检测到渲染核心。点击右侧按钮即可一键自动安装（或直接选壁纸点应用时后台自动下载），无需手动打开 GitHub。",
+                "Renderer core not found. Click Download Core for one-click setup (or just Apply a wallpaper to auto-download in background)—no manual GitHub step needed."
+            );
+        }
+        actions: [
+            Kirigami.Action {
+                visible: !root.engineInstalled && !root.installingEngine
+                icon.name: "download"
+                text: root.tr("一键下载核心", "Download Core")
+                onTriggered: root.installEngine()
+            }
+        ]
     }
 
     Kirigami.FormLayout {
         Layout.fillWidth: true
 
         RowLayout {
-            Kirigami.FormData.label: "创意工坊目录："
+            Kirigami.FormData.label: root.tr("创意工坊目录：", "Workshop Directory:")
             Layout.fillWidth: true
             QQC2.TextField {
                 Layout.fillWidth: true
                 text: cfg_WorkshopDir
+                placeholderText: root.tr("留空自动查找 Steam 创意工坊 (431960)", "Leave empty to auto-detect Steam Workshop (431960)")
                 onTextEdited: cfg_WorkshopDir = text
             }
             QQC2.Button {
-                text: "扫描"
+                text: root.tr("扫描", "Scan")
                 icon.name: "view-refresh"
                 onClicked: refreshList()
             }
@@ -186,7 +276,7 @@ ColumnLayout {
 
         QQC2.ComboBox {
             id: wallpaperCombo
-            Kirigami.FormData.label: "选择 Scene 壁纸："
+            Kirigami.FormData.label: root.tr("选择 Scene 壁纸：", "Select Scene Wallpaper:")
             Layout.fillWidth: true
             model: wallpaperList
             textRole: "title"
@@ -202,7 +292,7 @@ ColumnLayout {
         }
 
         RowLayout {
-            Kirigami.FormData.label: "壁纸路径 / .pkg："
+            Kirigami.FormData.label: root.tr("壁纸路径 / .pkg：", "Wallpaper Path / .pkg:")
             Layout.fillWidth: true
             QQC2.TextField {
                 Layout.fillWidth: true
@@ -213,13 +303,13 @@ ColumnLayout {
                 }
             }
             QQC2.Button {
-                text: "读取配置"
+                text: root.tr("读取配置", "Load Config")
                 onClicked: loadWallpaperProps()
             }
         }
 
         Image {
-            Kirigami.FormData.label: "预览："
+            Kirigami.FormData.label: root.tr("预览：", "Preview:")
             visible: currentPreview !== ""
             source: currentPreview
             Layout.preferredWidth: 280
@@ -229,7 +319,7 @@ ColumnLayout {
         }
 
         QQC2.SpinBox {
-            Kirigami.FormData.label: "目标帧率 (FPS)："
+            Kirigami.FormData.label: root.tr("目标帧率 (FPS)：", "Target Frame Rate (FPS):")
             from: 15
             to: 144
             value: cfg_Fps
@@ -237,8 +327,8 @@ ColumnLayout {
         }
 
         QQC2.CheckBox {
-            Kirigami.FormData.label: "音频频谱响应："
-            text: "捕获系统音频 (@DEFAULT_MONITOR@)"
+            Kirigami.FormData.label: root.tr("音频频谱响应：", "Audio Spectrum:")
+            text: root.tr("捕获系统音频 (@DEFAULT_MONITOR@)", "Capture system audio (@DEFAULT_MONITOR@)")
             checked: cfg_EnableAudio
             onToggled: cfg_EnableAudio = checked
         }
@@ -252,16 +342,16 @@ ColumnLayout {
         Layout.fillWidth: true
         Kirigami.Heading {
             level: 3
-            text: "壁纸属性配置（来自 project.json）"
+            text: root.tr("壁纸属性配置（来自 project.json）", "Wallpaper Properties (from project.json)")
             Layout.fillWidth: true
         }
         QQC2.Button {
-            text: "保存配置"
+            text: root.tr("保存配置", "Save Overrides")
             icon.name: "document-save"
             onClicked: root.saveCurrentProps()
         }
         QQC2.Button {
-            text: "恢复默认"
+            text: root.tr("恢复默认", "Reset Defaults")
             icon.name: "edit-undo"
             onClicked: root.resetCurrentProps()
         }
@@ -269,7 +359,7 @@ ColumnLayout {
 
     QQC2.Label {
         visible: propDefs.length === 0
-        text: "当前壁纸未在 project.json 中声明可配置属性。"
+        text: root.tr("当前壁纸未在 project.json 中声明可配置属性。", "This wallpaper defines no configurable properties in project.json.")
         opacity: 0.7
     }
 
@@ -285,7 +375,7 @@ ColumnLayout {
                 required property var modelData
                 Layout.fillWidth: true
                 implicitHeight: rowLoader.implicitHeight
-                Kirigami.FormData.label: (modelData.type === "group" || modelData.type === "text") ? "" : (modelData.label + "：")
+                Kirigami.FormData.label: (modelData.type === "group" || modelData.type === "text") ? "" : (modelData.label + (root.isZh ? "：" : ":"))
                 Kirigami.FormData.isSection: (modelData.type === "group" || modelData.type === "text")
 
                 Loader {
@@ -392,7 +482,7 @@ ColumnLayout {
 
     QQC2.CheckBox {
         id: showRawCheck
-        text: "显示 / 手动编辑配置 JSON"
+        text: root.tr("显示 / 手动编辑配置 JSON", "Show / Edit Raw JSON Overrides")
         checked: false
     }
 
