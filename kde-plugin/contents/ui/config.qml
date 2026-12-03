@@ -39,10 +39,36 @@ ColumnLayout {
         return "'" + String(s).replace(/'/g, "'\\''") + "'";
     }
 
+    function toAsciiJsonB64(str) {
+        var ascii = String(str || "{}").replace(/[^\x00-\x7F]/g, function(ch) {
+            return "\\u" + ("0000" + ch.charCodeAt(0).toString(16)).slice(-4);
+        });
+        return Qt.btoa(ascii);
+    }
+
+    function isCorruptedMojibake(val) {
+        return typeof val === "string" && (val.indexOf("\u00c3\u0083\u00c2") >= 0 || val.indexOf("\u00c3\u0082\u00c2") >= 0);
+    }
+
     function parsePropsJson() {
         try {
             var obj = JSON.parse(cfg_PropsJson || "{}");
-            if (obj && typeof obj === "object") return obj;
+            if (obj && typeof obj === "object") {
+                var changed = false;
+                for (var k in obj) {
+                    if (Object.prototype.hasOwnProperty.call(obj, k) && isCorruptedMojibake(obj[k])) {
+                        delete obj[k];
+                        changed = true;
+                    }
+                }
+                if (changed) {
+                    syncingJson = true;
+                    cfg_PropsJson = JSON.stringify(obj, null, 2);
+                    rawJsonEdit.text = cfg_PropsJson;
+                    syncingJson = false;
+                }
+                return obj;
+            }
         } catch (e) {}
         return {};
     }
@@ -184,7 +210,7 @@ ColumnLayout {
         var wp = cfg_WallpaperPath || "";
         if (!wp) return;
         var props = cfg_PropsJson || "{}";
-        var b64 = Qt.btoa(unescape(encodeURIComponent(props)));
+        var b64 = toAsciiJsonB64(props);
         propsExec.connectSource("python3 " + shellQuote(helperScript) + " --save-props " + shellQuote(wp) + " " + shellQuote(b64));
     }
 
@@ -263,6 +289,7 @@ ColumnLayout {
             Layout.fillWidth: true
             QQC2.TextField {
                 Layout.fillWidth: true
+                implicitWidth: 180
                 text: cfg_WorkshopDir
                 placeholderText: root.tr("留空自动查找 Steam 创意工坊 (431960)", "Leave empty to auto-detect Steam Workshop (431960)")
                 onTextEdited: cfg_WorkshopDir = text
@@ -278,6 +305,7 @@ ColumnLayout {
             id: wallpaperCombo
             Kirigami.FormData.label: root.tr("选择 Scene 壁纸：", "Select Scene Wallpaper:")
             Layout.fillWidth: true
+            implicitWidth: 180
             model: wallpaperList
             textRole: "title"
             onActivated: function(index) {
@@ -296,6 +324,7 @@ ColumnLayout {
             Layout.fillWidth: true
             QQC2.TextField {
                 Layout.fillWidth: true
+                implicitWidth: 180
                 text: cfg_WallpaperPath
                 onEditingFinished: {
                     cfg_WallpaperPath = text;
@@ -363,36 +392,28 @@ ColumnLayout {
         opacity: 0.7
     }
 
-    Kirigami.FormLayout {
+    ColumnLayout {
         Layout.fillWidth: true
+        spacing: Kirigami.Units.mediumSpacing
         visible: propDefs.length > 0
 
         Repeater {
             model: propDefs
 
-            delegate: Item {
-                id: propRow
+            delegate: Loader {
+                id: rowLoader
                 required property var modelData
+                property var prop: modelData
                 Layout.fillWidth: true
-                implicitHeight: rowLoader.implicitHeight
-                Kirigami.FormData.label: (modelData.type === "group" || modelData.type === "text") ? "" : (modelData.label + (root.isZh ? "：" : ":"))
-                Kirigami.FormData.isSection: (modelData.type === "group" || modelData.type === "text")
-
-                Loader {
-                    id: rowLoader
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    sourceComponent: {
-                        switch (propRow.modelData.type) {
-                        case "bool": return boolComp;
-                        case "slider": return sliderComp;
-                        case "combo": return comboComp;
-                        case "color": return colorComp;
-                        case "textinput": return textInputComp;
-                        default: return headingComp;
-                        }
+                sourceComponent: {
+                    switch (modelData.type) {
+                    case "bool": return boolComp;
+                    case "slider": return sliderComp;
+                    case "combo": return comboComp;
+                    case "color": return colorComp;
+                    case "textinput": return textInputComp;
+                    default: return headingComp;
                     }
-                    property var prop: propRow.modelData
                 }
             }
         }
@@ -403,57 +424,101 @@ ColumnLayout {
         Kirigami.Heading {
             level: 4
             text: prop.label
-            wrapMode: Text.WordWrap
+            wrapMode: Text.Wrap
+            Layout.fillWidth: true
+            topPadding: Kirigami.Units.smallSpacing
         }
     }
 
     Component {
         id: boolComp
-        QQC2.CheckBox {
-            checked: Boolean(root.getPropValue(prop.key, prop.value))
-            onToggled: root.setPropValue(prop.key, checked)
+        RowLayout {
+            spacing: Kirigami.Units.smallSpacing
+            QQC2.CheckBox {
+                id: chk
+                checked: Boolean(root.getPropValue(prop.key, prop.value))
+                onToggled: root.setPropValue(prop.key, checked)
+            }
+            QQC2.Label {
+                text: prop.label
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
+                MouseArea {
+                    anchors.fill: parent
+                    onClicked: {
+                        chk.checked = !chk.checked;
+                        root.setPropValue(prop.key, chk.checked);
+                    }
+                }
+            }
         }
     }
 
     Component {
         id: sliderComp
-        RowLayout {
-            spacing: Kirigami.Units.smallSpacing
+        ColumnLayout {
+            spacing: 2
+            property real curVal: Number(root.getPropValue(prop.key, prop.value))
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: Kirigami.Units.smallSpacing
+                QQC2.Label {
+                    text: prop.label
+                    wrapMode: Text.Wrap
+                    Layout.fillWidth: true
+                }
+                QQC2.Label {
+                    text: isNaN(curVal) ? "0" : curVal.toFixed((prop.step !== undefined && prop.step >= 1) ? 0 : 2)
+                    opacity: 0.75
+                    Layout.alignment: Qt.AlignRight | Qt.AlignVCenter
+                }
+            }
             QQC2.Slider {
                 id: sld
                 Layout.fillWidth: true
+                implicitWidth: 120
                 from: prop.min !== undefined ? prop.min : 0
                 to: prop.max !== undefined ? prop.max : 1
-                stepSize: prop.step !== undefined ? prop.step : 0.01
-                value: Number(root.getPropValue(prop.key, prop.value))
-                onMoved: root.setPropValue(prop.key, Number(value.toFixed(4)))
-            }
-            QQC2.Label {
-                text: sld.value.toFixed(2)
-                Layout.minimumWidth: 48
+                value: isNaN(curVal) ? from : curVal
+                onMoved: {
+                    var st = (prop.step !== undefined && prop.step > 0) ? prop.step : 0.01;
+                    var v = Math.round((value - from) / st) * st + from;
+                    v = Math.max(from, Math.min(to, Number(v.toFixed(4))));
+                    root.setPropValue(prop.key, v);
+                }
             }
         }
     }
 
     Component {
         id: comboComp
-        QQC2.ComboBox {
-            model: prop.options || []
-            textRole: "label"
-            Component.onCompleted: {
-                var cur = String(root.getPropValue(prop.key, prop.value));
-                var opts = prop.options || [];
-                for (var i = 0; i < opts.length; ++i) {
-                    if (String(opts[i].value) === cur) {
-                        currentIndex = i;
-                        break;
+        ColumnLayout {
+            spacing: 4
+            QQC2.Label {
+                text: prop.label
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
+            }
+            QQC2.ComboBox {
+                Layout.fillWidth: true
+                implicitWidth: 160
+                model: prop.options || []
+                textRole: "label"
+                Component.onCompleted: {
+                    var cur = String(root.getPropValue(prop.key, prop.value));
+                    var opts = prop.options || [];
+                    for (var i = 0; i < opts.length; ++i) {
+                        if (String(opts[i].value) === cur) {
+                            currentIndex = i;
+                            break;
+                        }
                     }
                 }
-            }
-            onActivated: function(idx) {
-                var opts = prop.options || [];
-                if (idx >= 0 && idx < opts.length) {
-                    root.setPropValue(prop.key, opts[idx].value);
+                onActivated: function(idx) {
+                    var opts = prop.options || [];
+                    if (idx >= 0 && idx < opts.length) {
+                        root.setPropValue(prop.key, opts[idx].value);
+                    }
                 }
             }
         }
@@ -461,18 +526,39 @@ ColumnLayout {
 
     Component {
         id: colorComp
-        KQuickControls.ColorButton {
-            color: root.weColorToQColor(String(root.getPropValue(prop.key, prop.value)))
-            dialogTitle: prop.label
-            onAccepted: root.setPropValue(prop.key, root.qColorToWeString(color))
+        RowLayout {
+            spacing: Kirigami.Units.smallSpacing
+            QQC2.Label {
+                text: prop.label
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
+            }
+            KQuickControls.ColorButton {
+                implicitWidth: 72
+                Layout.preferredWidth: 72
+                Layout.preferredHeight: 28
+                color: root.weColorToQColor(String(root.getPropValue(prop.key, prop.value)))
+                dialogTitle: prop.label
+                onAccepted: root.setPropValue(prop.key, root.qColorToWeString(color))
+            }
         }
     }
 
     Component {
         id: textInputComp
-        QQC2.TextField {
-            text: String(root.getPropValue(prop.key, prop.value || ""))
-            onEditingFinished: root.setPropValue(prop.key, text)
+        ColumnLayout {
+            spacing: 4
+            QQC2.Label {
+                text: prop.label
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
+            }
+            QQC2.TextField {
+                Layout.fillWidth: true
+                implicitWidth: 160
+                text: String(root.getPropValue(prop.key, prop.value || ""))
+                onEditingFinished: root.setPropValue(prop.key, text)
+            }
         }
     }
 

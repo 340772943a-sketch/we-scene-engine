@@ -50,6 +50,13 @@ WallpaperItem {
         return "'" + String(s).replace(/'/g, "'\\''") + "'";
     }
 
+    function toAsciiJsonB64(str) {
+        var ascii = String(str || "{}").replace(/[^\x00-\x7F]/g, function(ch) {
+            return "\\u" + ("0000" + ch.charCodeAt(0).toString(16)).slice(-4);
+        });
+        return Qt.btoa(ascii);
+    }
+
     function previewSource() {
         var p = root.configuration.WallpaperPath || "";
         if (!p) return "";
@@ -197,7 +204,7 @@ WallpaperItem {
         var fps = root.configuration.Fps || 30;
         var audio = root.configuration.EnableAudio ? "1" : "0";
         var props = root.configuration.PropsJson || "{}";
-        var propsB64 = Qt.btoa(unescape(encodeURIComponent(props)));
+        var propsB64 = toAsciiJsonB64(props);
         var w = Math.max(320, Math.min(1920, Math.round(root.width > 0 ? root.width : 1920)));
         var h = Math.max(240, Math.min(1080, Math.round(root.height > 0 ? root.height : 1080)));
         var cmd = "python3 " + shellQuote(helperScript)

@@ -2,6 +2,7 @@
 import base64
 import fcntl
 import glob
+import html
 import json
 import os
 import re
@@ -113,7 +114,17 @@ def install_engine_core() -> tuple[bool, str]:
 
 
 def strip_html(text: str) -> str:
-    return re.sub(r"<[^>]+>", "", str(text or "")).strip()
+    s = str(text or "")
+    s = re.sub(r"<br\s*/?>", " ", s, flags=re.IGNORECASE)
+    s = re.sub(r"<hr\s*/?>", " ", s, flags=re.IGNORECASE)
+    s = re.sub(r"<[^>]+>", "", s)
+    s = re.sub(r"&nbsp;?", " ", s, flags=re.IGNORECASE)
+    s = html.unescape(s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def is_corrupted_mojibake(val) -> bool:
+    return isinstance(val, str) and ("\u00c3\u0083\u00c2" in val or "\u00c3\u0082\u00c2" in val)
 
 
 def find_preview(folder: str) -> str:
@@ -209,7 +220,11 @@ def cmd_read_props(wallpaper_path: str):
         try:
             s = json.load(open(sp, encoding="utf-8"))
             if isinstance(s, dict):
-                saved = s
+                cleaned = {k: v for k, v in s.items() if not is_corrupted_mojibake(v)}
+                if len(cleaned) != len(s):
+                    with open(sp, "w", encoding="utf-8") as sf:
+                        json.dump(cleaned, sf, ensure_ascii=False, indent=2)
+                saved = cleaned
         except Exception:
             pass
     result = {
@@ -235,10 +250,17 @@ def cmd_read_props(wallpaper_path: str):
                     ptype = str(p.get("type", "")).lower()
                     if ptype not in ("bool", "slider", "combo", "color", "textinput", "text", "group"):
                         continue
+                    raw_text = str(p.get("text", ""))
+                    if raw_text.strip() == "ui_browse_properties_scheme_color":
+                        label = "主题配色 / Scheme Color"
+                    else:
+                        label = strip_html(raw_text)
+                    if not label:
+                        continue
                     entry = {
                         "key": key,
                         "type": ptype,
-                        "label": strip_html(p.get("text", key)) or key,
+                        "label": label,
                         "value": p.get("value"),
                     }
                     if ptype == "slider":
@@ -349,6 +371,8 @@ def cmd_start(wallpaper_path: str, fps: str, audio: str, props_b64: str, screen:
 
 
 def main():
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     if len(sys.argv) < 2:
         return
     mode = sys.argv[1]
