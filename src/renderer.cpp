@@ -895,7 +895,11 @@ void SceneRenderer::render(
                 p.drawText(QRect(0, 0, tw, th), Qt::AlignCenter, qtxt);
                 p.end();
 
+#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
                 QImage flipped = img.flipped(Qt::Vertical);
+#else
+                QImage flipped = img.mirrored(false, true);
+#endif
                 if (rt.texId == 0) gl->glGenTextures(1, &rt.texId);
                 gl->glBindTexture(GL_TEXTURE_2D, rt.texId);
                 gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);

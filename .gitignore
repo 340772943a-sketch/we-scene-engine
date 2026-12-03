@@ -10,3 +10,9 @@ qa/
 .cache/
 .vscode/
 *.user
+dist/
+*.pkg.tar.zst
+*.deb
+*.rpm
+*.AppImage
+*.tar.gz

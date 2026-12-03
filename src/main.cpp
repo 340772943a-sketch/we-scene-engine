@@ -2,7 +2,9 @@
 #include "renderer.hpp"
 #include "scene.hpp"
 
+#ifdef WE_HAVE_LAYERSHELLQT
 #include <LayerShellQt/Window>
+#endif
 #include <QApplication>
 #include <QCursor>
 #include <QElapsedTimer>
@@ -407,7 +409,12 @@ protected:
             glPixelStorei(GL_PACK_ALIGNMENT, 1);
             glReadPixels(0, 0, pw, ph, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
             QImage img(pixels.data(), pw, ph, pw * 4, QImage::Format_RGBA8888);
-            if (img.flipped(Qt::Vertical).save(QString::fromStdString(screenshotPath_))) {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
+            QImage outImg = img.flipped(Qt::Vertical);
+#else
+            QImage outImg = img.mirrored(false, true);
+#endif
+            if (outImg.save(QString::fromStdString(screenshotPath_))) {
                 std::cout << "[Screenshot] Saved to " << screenshotPath_ << " (" << pw << "x" << ph << ")\n";
             } else {
                 std::cerr << "[Screenshot] Failed to save " << screenshotPath_ << "\n";
@@ -591,6 +598,7 @@ int main(int argc, char* argv[]) {
         win.winId(); // force native QWindow creation before LayerShellQt
         if (QWindow* wh = win.windowHandle()) {
             if (targetScreen) wh->setScreen(targetScreen);
+#ifdef WE_HAVE_LAYERSHELLQT
             if (auto* layerWin = LayerShellQt::Window::get(wh)) {
                 layerWin->setLayer(LayerShellQt::Window::LayerBackground);
                 layerWin->setAnchors(LayerShellQt::Window::Anchors(
@@ -602,6 +610,7 @@ int main(int argc, char* argv[]) {
                 layerWin->setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityNone);
                 layerWin->setScope(QStringLiteral("wallpaper"));
             }
+#endif
         }
         win.showFullScreen();
     } else {

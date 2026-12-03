@@ -255,7 +255,11 @@ TextureResource TextureManager::loadImageFile(QOpenGLFunctions_3_3_Core* gl, con
     QImage img(QString::fromStdString(path.string()));
     if (img.isNull()) return {};
     // Flip vertically so all static images, masks, and FBOs share bottom-up OpenGL UVs
+#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
     QImage rgba = img.flipped(Qt::Vertical).convertToFormat(QImage::Format_RGBA8888);
+#else
+    QImage rgba = img.mirrored(false, true).convertToFormat(QImage::Format_RGBA8888);
+#endif
 
     GLuint id = 0;
     gl->glGenTextures(1, &id);

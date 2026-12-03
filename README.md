@@ -71,6 +71,25 @@ All build and runtime dependencies are compatible with **GPLv3**:
 
 ## Build & Install / 编译与安装
 
+### Prebuilt Packages (Releases) / 预编译安装包
+
+Download prebuilt packages from [GitHub Releases](https://github.com/340772943a-sketch/we-scene-engine/releases):
+从 [GitHub Releases](https://github.com/340772943a-sketch/we-scene-engine/releases) 下载对应格式安装包（`.pkg.tar.zst` 与 `.deb` 会同时安装 `we-scene-engine` 引擎与 KDE Plasma 6 插件）：
+
+- **Arch Linux** (`.pkg.tar.zst`):
+  ```bash
+  sudo pacman -U we-scene-engine-*.pkg.tar.zst
+  ```
+- **Debian / Ubuntu / KDE Neon** (`.deb`):
+  ```bash
+  sudo apt install ./we-scene-engine_*_amd64.deb
+  ```
+- **Portable AppImage** (`.AppImage` — pair with the KDE Store KPackage or `kpackagetool6 -i com.we.sceneengine-*.tar.gz`):
+  ```bash
+  chmod +x we-scene-engine-x86_64.AppImage
+  mkdir -p ~/.local/bin && cp we-scene-engine-x86_64.AppImage ~/.local/bin/we-scene-engine
+  ```
+
 ### 1. Build Engine Binary
 
 Install build dependencies (Arch Linux example):

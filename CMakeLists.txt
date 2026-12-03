@@ -1,12 +1,12 @@
 cmake_minimum_required(VERSION 3.20)
-project(we-scene-engine LANGUAGES CXX)
+project(we-scene-engine VERSION 1.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 
 find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets OpenGL OpenGLWidgets Qml)
-find_package(LayerShellQt REQUIRED)
+find_package(LayerShellQt QUIET)
 find_package(nlohmann_json REQUIRED)
 find_package(PkgConfig REQUIRED)
 
@@ -42,11 +42,33 @@ target_link_libraries(we-scene-engine PRIVATE
     Qt6::OpenGL
     Qt6::OpenGLWidgets
     Qt6::Qml
-    LayerShellQt::Interface
     nlohmann_json::nlohmann_json
     PkgConfig::FFMPEG
     PkgConfig::PULSE
     PkgConfig::LZ4
 )
 
-install(TARGETS we-scene-engine RUNTIME DESTINATION bin)
+if(LayerShellQt_FOUND)
+    target_link_libraries(we-scene-engine PRIVATE LayerShellQt::Interface)
+    target_compile_definitions(we-scene-engine PRIVATE WE_HAVE_LAYERSHELLQT=1)
+endif()
+
+include(GNUInstallDirs)
+install(TARGETS we-scene-engine RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(DIRECTORY kde-plugin/
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/plasma/wallpapers/com.we.sceneengine
+        PATTERN "__pycache__" EXCLUDE
+        PATTERN "*.pyc" EXCLUDE)
+
+set(CPACK_PACKAGE_NAME "we-scene-engine")
+set(CPACK_PACKAGE_VENDOR "340772943a-sketch")
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "Wallpaper Engine Scene OpenGL 3.3 renderer & KDE Plasma 6 wallpaper plugin")
+set(CPACK_PACKAGE_CONTACT "340772943a-sketch@users.noreply.github.com")
+set(CPACK_RESOURCE_FILE_LICENSE "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE")
+set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
+set(CPACK_DEBIAN_PACKAGE_SECTION "kde")
+set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
+set(CPACK_DEBIAN_PACKAGE_DEPENDS "python3")
+set(CPACK_RPM_FILE_NAME RPM-DEFAULT)
+set(CPACK_RPM_PACKAGE_LICENSE "GPL-3.0-or-later")
+include(CPack)

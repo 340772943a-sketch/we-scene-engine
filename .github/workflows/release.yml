@@ -1,0 +1,109 @@
+name: Build & Release Packages
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-ubuntu-packages:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake ninja-build pkg-config build-essential dpkg-dev file wget \
+            qt6-base-dev qt6-base-dev-tools qt6-declarative-dev qt6-wayland \
+            libgl1-mesa-dev libxcb-cursor0 libxkbcommon-dev \
+            nlohmann-json3-dev libavformat-dev libavcodec-dev libavutil-dev \
+            libswscale-dev libpulse-dev liblz4-dev
+
+      - name: Configure & Build Release
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
+          cmake --build build -j"$(nproc)"
+
+      - name: Build .deb package via CPack
+        run: |
+          cd build
+          cpack -G DEB
+          ls -lh *.deb
+
+      - name: Build portable AppImage
+        run: |
+          DESTDIR="$(pwd)/AppDir" cmake --install build --prefix /usr
+          mkdir -p AppDir/usr/share/applications AppDir/usr/share/icons/hicolor/256x256/apps
+          cat > AppDir/usr/share/applications/we-scene-engine.desktop << 'DESKTOP'
+          [Desktop Entry]
+          Type=Application
+          Name=WE Scene Engine
+          Exec=we-scene-engine
+          Icon=we-scene-engine
+          Categories=Utility;Graphics;
+          DESKTOP
+
+          python3 - << 'PY'
+          import os, struct, zlib
+          w = h = 256
+          rows = []
+          for y in range(h):
+              row = bytearray([0])
+              for x in range(w):
+                  dx, dy = (x - 128) / 110.0, (y - 128) / 110.0
+                  r2 = dx * dx + dy * dy
+                  if r2 < 0.85:
+                      row += bytes([30, 88, 175, 255])
+                  elif r2 < 1.0:
+                      row += bytes([110, 215, 255, 255])
+                  else:
+                      row += bytes([14, 24, 48, 255])
+              rows.append(bytes(row))
+          raw = b"".join(rows)
+          def chunk(tag, data):
+              return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+          png = (
+              b"\x89PNG\r\n\x1a\n"
+              + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
+              + chunk(b"IDAT", zlib.compress(raw, 6))
+              + chunk(b"IEND", b"")
+          )
+          with open("AppDir/usr/share/icons/hicolor/256x256/apps/we-scene-engine.png", "wb") as f:
+              f.write(png)
+          PY
+
+          wget -q https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
+          wget -q https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-x86_64.AppImage
+          chmod +x linuxdeploy-x86_64.AppImage linuxdeploy-plugin-qt-x86_64.AppImage
+
+          export APPIMAGE_EXTRACT_AND_RUN=1
+          export QMAKE="${QMAKE:-$(command -v qmake6 || echo /usr/lib/qt6/bin/qmake)}"
+          export OUTPUT="we-scene-engine-x86_64.AppImage"
+          export LDAI_OUTPUT="we-scene-engine-x86_64.AppImage"
+          ./linuxdeploy-x86_64.AppImage --appdir AppDir --plugin qt --output appimage
+          if [ ! -f we-scene-engine-x86_64.AppImage ]; then
+            mv WE_Scene_Engine*.AppImage we-scene-engine-x86_64.AppImage
+          fi
+          ls -lh we-scene-engine-x86_64.AppImage
+
+      - name: Upload .deb and .AppImage to GitHub Release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          for i in 1 2 3 4 5 6; do
+            if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+              break
+            fi
+            sleep 10
+          done
+          if ! gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release create "${GITHUB_REF_NAME}" --title "${GITHUB_REF_NAME}" --generate-notes
+          fi
+          gh release upload "${GITHUB_REF_NAME}" build/*.deb we-scene-engine-x86_64.AppImage --clobber

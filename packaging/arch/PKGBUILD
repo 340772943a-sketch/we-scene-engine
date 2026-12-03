@@ -1,0 +1,25 @@
+# Maintainer: 340772943a-sketch <340772943a-sketch@users.noreply.github.com>
+pkgname=we-scene-engine
+pkgver=1.0.0
+pkgrel=1
+pkgdesc='OpenGL 3.3 Wallpaper Engine Scene renderer & KDE Plasma 6 Wayland wallpaper plugin'
+arch=('x86_64')
+url='https://github.com/340772943a-sketch/we-scene-engine'
+license=('GPL-3.0-or-later')
+depends=('qt6-base' 'qt6-declarative' 'layer-shell-qt' 'ffmpeg' 'libpulse' 'lz4' 'python')
+makedepends=('cmake' 'ninja' 'nlohmann-json' 'pkgconf')
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cmake -B build -S "${pkgname}-${pkgver}" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/usr
+  cmake --build build
+}
+
+package() {
+  DESTDIR="${pkgdir}" cmake --install build
+  install -Dm644 "${srcdir}/${pkgname}-${pkgver}/LICENSE" \
+    "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}
